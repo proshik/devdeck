@@ -97,29 +97,64 @@ final class ProcessManagerAdoptionTests: XCTestCase {
         await yieldUntil { m.states[c.id] == .daemonRunning }
         XCTAssertEqual(m.watchdogPhases[c.id], .armed,
                        "the watchdog arms via the persisted flag, as with any start")
+        // Asserted AFTER .started is delivered: the banner would fire in apply(.started), so an
+        // earlier check proves nothing. An automatic adoption restart posts nothing at all.
+        XCTAssertTrue(notifier.posted.isEmpty,
+                      "no banners for an automatic restart — not even daemonStarted")
     }
 
     func testLegacyRestartWithStuckPortSurfacesTheConflictPanel() async throws {
-        // The survivor ignores SIGTERM: after the kill-and-wait window the migrated command
-        // starts anyway, fails on the occupied port, and the EXISTING reactive check raises
-        // the conflict panel — no new machinery.
+        // The survivor ignores SIGTERM: after the kill-and-wait the port is STILL occupied. The
+        // start goes through the same PROACTIVE port check a user run gets, which raises the
+        // conflict panel and never launches — with the watchdog off, too (the reactive check
+        // cannot do this: a real process reports .started before it dies, so wasDaemonRunning
+        // would already be true when the failure arrived).
         let fake = FakeCommandRunner()
         let reaper = FakeDaemonReaper()
         let inspector = FakePortInspector()
         inspector.occupants[1080] = PortOccupant(pid: 9001, processName: "ssh")   // never frees
         var c = migratedTunnel()
-        c.watchdogEnabled = false   // the panel must come from the reactive check, not the watchdog
+        c.watchdogEnabled = false   // the panel must not depend on the watchdog
         reaper.orphanByCommand[c.legacyCommandString!] = 9001
         let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: reaper,
                                portInspector: inspector, policy: Self.fastPolicy)
 
         m.adoptSurvivingDaemons(commands: [c.id: c])
 
-        await sleepUntil { fake.startedCommandIDs.count == 1 }
-        XCTAssertEqual(reaper.forceKilled, [9001], "SIGKILL escalation ran")
-        try XCTUnwrap(fake.controller(for: c.id)).terminate(1)   // bind fails on the occupied port
         await sleepUntil { m.portConflicts[c.id] != nil }
         XCTAssertEqual(m.portConflicts[c.id]?.occupant.pid, 9001)
+        XCTAssertTrue(fake.startedCommandIDs.isEmpty,
+                      "the proactive check blocks the launch — no doomed start")
+        XCTAssertEqual(m.states[c.id], .idle)
+    }
+
+    func testStopDuringLegacyRestartWindowCancelsTheStart() async throws {
+        // Inside the kill-and-wait window the row shows a stop button (no handle, no adopted
+        // PID — only the .running marker). A stop (or a proxy deselect) lands while the port
+        // wait is still running; the pending automatic start must honor it and leave the row
+        // at rest instead of bringing the tunnel up against the user's will.
+        let fake = FakeCommandRunner()
+        let reaper = FakeDaemonReaper()
+        let inspector = FakePortInspector()
+        inspector.occupants[1080] = PortOccupant(pid: 9001, processName: "ssh")   // never frees — the wait runs its full course
+        let c = migratedTunnel()
+        reaper.orphanByCommand[c.legacyCommandString!] = 9001
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: reaper,
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+        XCTAssertEqual(m.states[c.id], .running, "the kill-and-wait window is open")
+        m.stop(c.id)
+        XCTAssertEqual(m.states[c.id], .idle, "the stale spinner is dropped at once")
+
+        // The restart task finishes its kill-and-wait (SIGKILL escalation + both port-free
+        // timeouts, ~200 ms here) and must find the stop: no start, ever.
+        await sleepUntil { !reaper.forceKilled.isEmpty }   // the wait ran to the SIGKILL escalation
+        try await Task.sleep(for: .milliseconds(400))      // let the second port-free timeout elapse
+        XCTAssertTrue(fake.startedCommandIDs.isEmpty,
+                      "an explicit stop during the window cancels the pending start")
+        XCTAssertEqual(m.states[c.id], .idle)
+        XCTAssertNil(m.portConflicts[c.id])
     }
 
     func testLegacyStringNotProbedWhenCurrentCommandMatches() {

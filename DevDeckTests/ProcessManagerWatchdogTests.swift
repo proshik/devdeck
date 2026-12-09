@@ -247,4 +247,40 @@ final class ProcessManagerWatchdogTests: XCTestCase {
         await sleepUntil { fake.startedCommandIDs.count == 4 }
         await sleepUntil { m.watchdogPhases[c.id] == .gaveUp }
     }
+
+    // MARK: - Stability window vs the black-hole attempt lifetime
+
+    func testDefaultStabilityWindowOutlivesATunnelAttempt() {
+        // A black-holed tunnel attempt (firewall, a dead VDS) lives ~ConnectTimeout (10 s) plus
+        // spawn/DNS. The window must exceed that, or the stability reset fires while the attempt
+        // still looks alive — zeroing the counter between every attempt, so the give-up limit is
+        // never reached and the tunnel restarts forever, ~every 12 s.
+        XCTAssertGreaterThanOrEqual(SupervisionPolicy().stabilityWindow, .seconds(15),
+                                    "the window must outlive the tunnel's ConnectTimeout")
+    }
+
+    func testFailureCounterSurvivesAttemptsThatDieInsideTheStabilityWindow() async throws {
+        // The black-hole shape in fast time: every attempt lives 100 ms — longer than the base
+        // restart delays, but INSIDE the 150 ms stability window (a real tunnel: ~10.5 s inside
+        // the 15 s window). The counter must then grow to the limit and give up; a reset here
+        // would restart the tunnel forever.
+        let fake = FakeCommandRunner()
+        var c = daemon()
+        c.maxWatchdogRestarts = 3
+        let m = makeManager(runner: fake, policy: Self.shortBasePolicy)
+
+        m.run(c)
+        for attempt in 1...4 {                                         // initial start + 3 restarts
+            await sleepUntil { fake.startedCommandIDs.count == attempt }
+            let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+            ctrl.started(pid: Int32(attempt))
+            await yieldUntil { m.states[c.id] == .daemonRunning }
+            try? await Task.sleep(for: .milliseconds(100))             // dies inside the window
+            ctrl.terminate(1)
+        }
+
+        await sleepUntil { m.watchdogPhases[c.id] == .gaveUp }
+        XCTAssertEqual(fake.startedCommandIDs.count, 4,
+                       "the counter survived every short-lived attempt — the limit was reached")
+    }
 }

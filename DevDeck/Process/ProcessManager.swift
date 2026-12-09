@@ -6,8 +6,13 @@ import Observation
 struct SupervisionPolicy: Sendable {
     /// Pauses before consecutive restart attempts; the count is the attempt limit.
     var restartDelays: [Duration] = [.seconds(2), .seconds(3), .seconds(5)]
-    /// `daemonRunning` held this long → the failure counter resets.
-    var stabilityWindow: Duration = .seconds(10)
+    /// `daemonRunning` held this long → the failure counter resets. Must EXCEED the worst-case
+    /// lifetime of a failing attempt: a black-holed tunnel (firewall, a dead VDS behind a NAT)
+    /// dies of its `ConnectTimeout` (10 s) plus spawn/DNS, and a window shorter than that fires
+    /// while the attempt still looks alive — resetting the counter between every attempt, so the
+    /// give-up limit is never reached and the tunnel restarts forever. 15 s covers the 10 s
+    /// timeout with spawn/DNS to spare.
+    var stabilityWindow: Duration = .seconds(15)
     /// `isAlive` poll period for adopted daemons (they have no output stream).
     var adoptedPollInterval: Duration = .seconds(3)
     /// Port-free poll period after killing the occupant.
@@ -246,11 +251,24 @@ final class ProcessManager {
     /// Chain steps bypass this (they call `startRun`) — the reactive check covers them.
     func run(_ command: Command) {
         notifier.prepareForUserRun()
+        runWithPortPrecheck(command, notifiesStart: true)
+    }
+
+    /// The proactive occupied-port check shared by the UI run path and the automatic
+    /// legacy-adoption restart: a daemon with a known port and no live run consults lsof BEFORE
+    /// launching — an occupant raises the conflict panel instead of a doomed start (the reactive
+    /// check can't do that job: a real process reports `.started` before it dies, so
+    /// `wasDaemonRunning` is already true when the failure arrives).
+    ///
+    /// `notifiesStart` threads the `.daemonStarted` banner: user runs announce themselves; the
+    /// automatic adoption restart fires at app launch, before anyone is watching — its log line
+    /// and the row flipping to running tell the story. Watchdog restarts keep the banner.
+    private func runWithPortPrecheck(_ command: Command, notifiesStart: Bool) {
         portConflicts[command.id] = nil   // a fresh run clears a stale panel
         guard command.isDaemon, let port = command.port,
               active[command.id] == nil, adoptedPIDs[command.id] == nil else {
             // Restart-over-self needs no pre-check: startRun preempts our own port holder.
-            launch(command)
+            launch(command, notifiesStart: notifiesStart)
             return
         }
         states[command.id] = .running   // immediate spinner while lsof runs
@@ -268,16 +286,16 @@ final class ProcessManager {
                     "Port \(port) is occupied by \(occupant.processName) (PID \(occupant.pid)) — “\(command.name)” not started",
                     level: .warn)
             } else {
-                self.launch(command)
+                self.launch(command, notifiesStart: notifiesStart)
             }
         }
     }
 
     /// Launch without the port pre-check. With a non-empty `appsToQuit` — memory freeing:
     /// gently quit the apps → run → on the terminal event (always) relaunch the closed ones.
-    private func launch(_ command: Command) {
+    private func launch(_ command: Command, notifiesStart: Bool = true) {
         guard !command.appsToQuit.isEmpty else {
-            startRun(command)
+            startRun(command, notifiesStart: notifiesStart)
             return
         }
         // Memory freeing: quit → run → relaunch. The token prevents a restart from producing
@@ -297,8 +315,11 @@ final class ProcessManager {
 
     /// Start a run without memory orchestration. Returns the token (for a chain step),
     /// or nil if the launch is rejected (sudo daemon).
+    /// `notifiesStart` suppresses the `.daemonStarted` banner for automatic starts —
+    /// see `runWithPortPrecheck`.
     @discardableResult
-    private func startRun(_ command: Command, isWatchdogRestart: Bool = false) -> UUID? {
+    private func startRun(_ command: Command, isWatchdogRestart: Bool = false,
+                          notifiesStart: Bool = true) -> UUID? {
         launchCounts[command.id, default: 0] += 1
         // Hard rule: a sudo daemon is impossible (no stream/pid/stop).
         guard !(command.needsSudo && command.isDaemon) else {
@@ -377,7 +398,8 @@ final class ProcessManager {
         // crash. All state mutations must run on main.
         consumers[id] = Task { @MainActor [weak self] in
             for await event in handle.output {
-                self?.apply(event, token: token, commandID: id, isDaemon: isDaemon, name: name)
+                self?.apply(event, token: token, commandID: id, isDaemon: isDaemon, name: name,
+                            notifiesStart: notifiesStart)
             }
         }
         return token
@@ -399,6 +421,14 @@ final class ProcessManager {
         }
         stopRequested.insert(commandID)
         active[commandID]?.stop()
+        // A .running marker with no handle and no adopted PID is the legacy-adoption restart's
+        // kill-and-wait window (the port pre-check marks itself in `portPrecheckTokens`). There
+        // is nothing to stop yet — drop the stale spinner; the pending start honors
+        // `stopRequested` when its task resumes.
+        if active[commandID] == nil, portPrecheckTokens[commandID] == nil,
+           states[commandID] == .running {
+            states[commandID] = .idle
+        }
     }
 
     /// Clear the log buffer (the "Clear" button in LogView).
@@ -870,14 +900,14 @@ final class ProcessManager {
     /// A daemon matched only by its pre-migration line still RUNS the old command — for a
     /// migrated tunnel, one without keepalives, so silent-death recovery would not apply to it
     /// until its natural death. Kill the survivor and start the migrated command once, borrowing
-    /// the conflict resolver's kill-and-wait so the new bind doesn't race the old socket. A port
-    /// that never frees surfaces through the EXISTING path: the start fails on the occupied port
-    /// and the reactive check raises the conflict panel. No user notification — the log and the
-    /// row flipping to running tell the story.
+    /// the conflict resolver's kill-and-wait so the new bind doesn't race the old socket. The
+    /// start itself goes through the SAME proactive port check a user run gets (`runWithPortPrecheck`):
+    /// a port that never frees raises the conflict panel and blocks the launch — with the watchdog
+    /// off, too. No user notification — the log and the row flipping to running tell the story.
     private func restartLegacyAdopted(_ command: Command, orphanPID: Int32) {
         DiagnosticLog.shared.log(
             "Adopted pre-update daemon “\(command.name)” — restarting once to apply the migrated command")
-        states[command.id] = .running   // spinner over the kill-and-wait window; startRun re-sets it
+        states[command.id] = .running   // spinner over the kill-and-wait window; the start re-sets it
         reaper.killTree(pid: orphanPID)
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -895,7 +925,15 @@ final class ProcessManager {
             // proceed only if the command is still in the restart window marked above.
             guard self.states[command.id] == .running,
                   self.active[command.id] == nil, self.adoptedPIDs[command.id] == nil else { return }
-            self.startRun(command)
+            // An explicit stop during the window (the popover's stop button, a proxy deselect)
+            // could only record its intent — there was no handle to stop. It MUST win over the
+            // pending automatic start: honor it and leave the row at rest.
+            guard !self.stopRequested.contains(command.id) else {
+                self.stopRequested.remove(command.id)
+                self.states[command.id] = .idle
+                return
+            }
+            self.runWithPortPrecheck(command, notifiesStart: false)
         }
     }
 
@@ -1272,7 +1310,8 @@ final class ProcessManager {
 
     // MARK: single mutator (always on main)
 
-    private func apply(_ event: RunnerOutput, token: UUID, commandID: UUID, isDaemon: Bool, name: String) {
+    private func apply(_ event: RunnerOutput, token: UUID, commandID: UUID, isDaemon: Bool, name: String,
+                       notifiesStart: Bool = true) {
         // Regression guard for the off-main fix: every @Observable mutation must run on main.
         assert(Thread.isMainThread, "ProcessManager.apply must run on the main thread")
 
@@ -1286,7 +1325,9 @@ final class ProcessManager {
             if isDaemon {
                 states[commandID] = .daemonRunning
                 DiagnosticLog.shared.log("Daemon up: \(tag)")
-                notifier.post(.daemonStarted(name: name))
+                // The banner is for someone watching the UI; an automatic start (the legacy-adoption
+                // restart) fires at app launch, before anyone is — the log above tells it.
+                if notifiesStart { notifier.post(.daemonStarted(name: name)) }
                 resumeStep(token: token, .daemonRunning)   // a daemon step advances the chain while staying alive
                 if watchdogArmed.contains(commandID) { startStabilityTask(commandID, token: token) }
             }
