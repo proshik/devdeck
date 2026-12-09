@@ -63,6 +63,26 @@ enum TrayIcon {
         return isLive ? .live : .dim
     }
 
+    /// Apply an indicator state to the overlay view — the tray's whole view juggling, extracted
+    /// so the wiring (tint included) is testable without a status item.
+    static func applyProxyIndicator(_ state: ProxyIndicatorState, to view: NSImageView) {
+        switch state {
+        case .hidden:
+            view.isHidden = true
+            view.alphaValue = 0
+        case .live:
+            view.isHidden = false
+            view.alphaValue = 1
+        case .dim:
+            view.isHidden = false
+            view.alphaValue = 0.4
+        }
+        // A template image is a mask — the color comes from the HOST, and unlike NSButton a
+        // plain NSImageView does not tint it on its own. .labelColor is dynamic, so the ⇄
+        // follows the menu bar appearance (light/dark) like the glyph under it.
+        view.contentTintColor = .labelColor
+    }
+
     /// Mini "traffic goes through a middleman" glyph: two opposing horizontal arrows (⇄).
     /// Drawn in code like the main glyph → crisp at 9 pt, where a font-drawn character turns
     /// to mush. Template — but a template is only a MASK: the actual color comes from the

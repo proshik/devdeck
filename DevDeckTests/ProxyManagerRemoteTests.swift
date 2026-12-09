@@ -1,4 +1,5 @@
 import XCTest
+import Observation
 @testable import DevDeck
 
 /// Remote (SSH) proxy lifecycle: selecting one holds TWO daemons — the user-visible ssh tunnel
@@ -162,6 +163,42 @@ final class ProxyManagerRemoteTests: XCTestCase {
                          message: "the new tunnel did not start after the old one exited")
         XCTAssertNil(rig.processManager.portConflicts[second.tunnelCommandID!])
         XCTAssertEqual(rig.store.config.settings.activeRemoteProxyID, second.id)
+    }
+
+    /// The tray's indicator observes `activeProxy?.isLive`. While a deferred start waits, the
+    /// read must still reach `processManager.states` — returning at the pending-start guard
+    /// registers no observation at all, and the overlay stays dim after the pair comes up until
+    /// an unrelated mutation happens to re-arm the tracking.
+    func testIndicatorObservationDuringADeferredStartTracksTheDaemonStates() async throws {
+        final class Flag: @unchecked Sendable { var fired = false }
+        let rig = makeRig()
+        rig.runner.autoTerminateOnStopCode = nil   // the old pair exits only when the test terminates it
+        addAndSelect(rig)
+        await rig.bringBothUp()
+        let firstTunnel = try XCTUnwrap(rig.tunnelController)
+        rig.manager.addRemoteProxy(name: "vds2", destination: "user@vds2", localPort: 18888, socksPort: 1080)
+        let second = try XCTUnwrap(rig.store.config.remoteProxies.first { $0.name == "vds2" })
+
+        rig.manager.setActiveRemoteProxy(second)   // the old pair is still up → the start defers
+        XCTAssertEqual(rig.manager.pendingRemoteStart, second.id)
+        XCTAssertEqual(rig.manager.activeProxy?.isLive, false, "the deferred start is not usable yet")
+
+        // The registration the tray makes while the start is pending: the answer is "not live",
+        // but the read must touch the daemon states so the coming-up mutation is seen.
+        let flag = Flag()
+        withObservationTracking { _ = rig.manager.activeProxy?.isLive } onChange: { flag.fired = true }
+
+        firstTunnel.terminate(143)
+        rig.bridgeController?.terminate(0)
+        await sleepUntil({ rig.runner.startedCommandIDs.contains(second.tunnelCommandID!) },
+                         message: "the new tunnel did not start after the old one exited")
+        XCTAssertTrue(flag.fired,
+                      "a states mutation must reach an observation registered during the deferred start")
+
+        // And the indicator's answer flips to live once the new pair is up.
+        try XCTUnwrap(rig.runner.controller(for: second.tunnelCommandID!)).started(pid: 43)
+        rig.bridgeController?.started(pid: nil)
+        await yieldUntil { rig.manager.activeProxy?.isLive == true }
     }
 
     /// Choosing the same proxy again while its start waits joins that start: no early pre-check

@@ -19,14 +19,11 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
 
     /// Mini ⇄ pinned to the glyph's bottom-left corner: an active proxy is in play. Dimmed, not
     /// hidden, when the proxy is selected but not live — "selected but down" is a state worth
-    /// seeing, unlike "no proxy at all".
+    /// seeing, unlike "no proxy at all". Every visible property (hidden/alpha/tint) is owned by
+    /// `TrayIcon.applyProxyIndicator`, applied on the first refresh before the view can show.
     private let proxyView: NSImageView = {
         let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 9, height: 9))
         view.image = TrayIcon.proxyGlyph()
-        // A template image is a mask — the color comes from the HOST, and unlike NSButton a
-        // plain NSImageView does not tint it on its own. .labelColor is dynamic, so the ⇄
-        // follows the menu bar appearance (light/dark) like the glyph under it.
-        view.contentTintColor = .labelColor
         view.isHidden = true
         return view
     }()
@@ -145,16 +142,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     private func refreshProxyIndicator() {
-        switch TrayIcon.proxyIndicatorState(isLive: proxyManager.activeProxy?.isLive) {
-        case .hidden:
-            proxyView.isHidden = true
-        case .live:
-            proxyView.isHidden = false
-            proxyView.alphaValue = 1
-        case .dim:
-            proxyView.isHidden = false
-            proxyView.alphaValue = 0.4
-        }
+        TrayIcon.applyProxyIndicator(
+            TrayIcon.proxyIndicatorState(isLive: proxyManager.activeProxy?.isLive), to: proxyView)
     }
 
     @objc private func togglePopover() {

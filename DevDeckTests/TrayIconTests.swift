@@ -19,4 +19,23 @@ final class TrayIconTests: XCTestCase {
         XCTAssertTrue(TrayIcon.proxyGlyph().isTemplate,
                       "template → the host view's tint follows the menu bar appearance")
     }
+
+    func testProxyIndicatorApplicationDrivesTheOverlayView() {
+        let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 9, height: 9))
+
+        TrayIcon.applyProxyIndicator(.hidden, to: view)
+        XCTAssertTrue(view.isHidden)
+        XCTAssertEqual(view.alphaValue, 0)
+
+        TrayIcon.applyProxyIndicator(.live, to: view)
+        XCTAssertFalse(view.isHidden)
+        XCTAssertEqual(view.alphaValue, 1)
+
+        TrayIcon.applyProxyIndicator(.dim, to: view)
+        XCTAssertFalse(view.isHidden)
+        XCTAssertEqual(view.alphaValue, 0.4, accuracy: 0.001)
+
+        XCTAssertEqual(view.contentTintColor, .labelColor,
+                       "the tint is part of the wiring — without it a template ⇄ stays black")
+    }
 }

@@ -308,11 +308,17 @@ final class ProxyManager {
     /// This is the ONLY definition of "usable" for the remote kind — the endpoint is loopback,
     /// so reachability says nothing; process state is everything.
     private func remoteDaemonsRunning(_ remote: RemoteProxy) -> Bool {
+        guard let tunnelID = remote.tunnelCommandID, let processManager else { return false }
+        // Read BOTH states before the pending-start short-circuit below: the tray's
+        // withObservationTracking registers whatever this read touches — returning before the
+        // states read (while a deferred start waits) leaves the indicator's observation blind
+        // to the tunnel/bridge coming up, and the overlay stays dim until an unrelated
+        // mutation happens to re-arm it.
+        let tunnelUp = processManager.states[tunnelID] == .daemonRunning
+        let bridgeUp = processManager.states[RemoteProxy.bridgeDaemonID] == .daemonRunning
         // While its start waits, the bridge still running is the previous proxy's.
         guard pendingRemoteStart == nil else { return false }
-        guard let tunnelID = remote.tunnelCommandID, let processManager else { return false }
-        return processManager.states[tunnelID] == .daemonRunning
-            && processManager.states[RemoteProxy.bridgeDaemonID] == .daemonRunning
+        return tunnelUp && bridgeUp
     }
 
     /// The remote proxy as the rest of the client side sees it — the same shape a Bonjour find
