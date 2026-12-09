@@ -157,6 +157,60 @@ final class ProcessManagerAdoptionTests: XCTestCase {
         XCTAssertNil(m.portConflicts[c.id])
     }
 
+    func testStopDuringPortPrecheckWindowCancelsTheStart() async throws {
+        // The proactive pre-check's lsof window: the row shows a stop button, there is still no
+        // handle, and startRun clears stopRequested unconditionally — so the pre-check task
+        // itself must honor the stop before launching. The gate parks the pre-check's lsof query
+        // (query #2 — the kill-and-wait's port-free poll is #1) while the stop lands.
+        let fake = FakeCommandRunner()
+        let reaper = FakeDaemonReaper()
+        let inspector = FakePortInspector()
+        inspector.park(query: 2, forPort: 1080)
+        let c = migratedTunnel()
+        reaper.orphanByCommand[c.legacyCommandString!] = 9001
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: reaper,
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+        await sleepUntil { inspector.queriedPorts.count == 2 }   // the pre-check's lsof is parked
+        XCTAssertEqual(m.states[c.id], .running)
+        m.stop(c.id)
+        XCTAssertEqual(m.states[c.id], .running, "the pre-check task owns the spinner now")
+
+        inspector.openGate()
+        await sleepUntil { m.states[c.id] == .idle }
+        XCTAssertTrue(fake.startedCommandIDs.isEmpty,
+                      "a stop inside the pre-check window cancels the pending start")
+        XCTAssertNil(m.portConflicts[c.id])
+    }
+
+    func testLegacyRestartWithAppsToQuitStaysSilent() async throws {
+        // The migration deliberately keeps appsToQuit (memory freeing) on the migrated command —
+        // and the appsToQuit branch of launch() used to drop the notifiesStart flag, so the quiet
+        // automatic restart announced itself with a banner. Asserted AFTER .started is delivered:
+        // the banner fires in apply(.started), an earlier check proves nothing.
+        let fake = FakeCommandRunner()
+        let reaper = FakeDaemonReaper()
+        let notifier = FakeNotifier()
+        let apps = FakeAppController()
+        apps.willQuit = ["com.example.hog"]
+        var c = migratedTunnel()
+        c.appsToQuit = [AppRef(bundleID: "com.example.hog", name: "Memory Hog")]
+        reaper.orphanByCommand[c.legacyCommandString!] = 9001
+        let m = ProcessManager(runner: fake, notifier: notifier, appController: apps, reaper: reaper,
+                               portInspector: FakePortInspector(), policy: Self.fastPolicy)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        let started = try XCTUnwrap(fake.controller(for: c.id))
+        started.started(pid: 42)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        XCTAssertEqual(apps.quitCalls, [["com.example.hog"]], "memory freeing ran before the start")
+        XCTAssertTrue(notifier.posted.isEmpty,
+                      "no banners for an automatic restart — not even daemonStarted")
+    }
+
     func testLegacyStringNotProbedWhenCurrentCommandMatches() {
         let reaper = FakeDaemonReaper()
         var c = daemon()

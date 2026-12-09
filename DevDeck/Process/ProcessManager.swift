@@ -293,6 +293,14 @@ final class ProcessManager {
             let occupant = await self.checkPort(port)
             guard self.portPrecheckTokens[command.id] == precheckToken else { return }
             self.portPrecheckTokens[command.id] = nil
+            // A stop (or a proxy deselect) landed while lsof ran: startRun clears stopRequested
+            // unconditionally, so this is the last chance to honor it — no launch, no conflict
+            // panel, row at rest.
+            if self.stopRequested.contains(command.id) {
+                self.stopRequested.remove(command.id)
+                self.states[command.id] = .idle
+                return
+            }
             if let occupant {
                 self.states[command.id] = .idle
                 self.portConflicts[command.id] = PortConflict(port: port, occupant: occupant, command: command)
@@ -321,7 +329,15 @@ final class ProcessManager {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let closed = await self.quitApps(command.appsToQuit, for: command.id)
-            _ = await self.awaitRun(command)
+            // A stop during the app-quit window must win over the pending start: awaitRun →
+            // startRun clears stopRequested unconditionally, so honor it here — no start, row
+            // at rest (the closed apps stay closed, as on the preemption path below).
+            guard !self.stopRequested.contains(command.id) else {
+                self.stopRequested.remove(command.id)
+                self.states[command.id] = .idle
+                return
+            }
+            _ = await self.awaitRun(command, notifiesStart: notifiesStart)
             guard self.memoryTokens[command.id] == memoryToken else { return }   // preempted — don't relaunch
             self.relaunchApps(closed, for: command.id)
         }
@@ -436,9 +452,9 @@ final class ProcessManager {
         stopRequested.insert(commandID)
         active[commandID]?.stop()
         // A .running marker with no handle and no adopted PID is the legacy-adoption restart's
-        // kill-and-wait window (the port pre-check marks itself in `portPrecheckTokens`). There
-        // is nothing to stop yet — drop the stale spinner; the pending start honors
-        // `stopRequested` when its task resumes.
+        // kill-and-wait window. There is nothing to stop yet — drop the stale spinner at once.
+        // (The port pre-check marks itself in `portPrecheckTokens` and drops its own spinner
+        // when it resumes; both pending-start paths honor `stopRequested` before launching.)
         if active[commandID] == nil, portPrecheckTokens[commandID] == nil,
            states[commandID] == .running {
             states[commandID] = .idle
@@ -616,9 +632,10 @@ final class ProcessManager {
 
     /// Start a run and await its terminal/daemon-start (for a chain step and a direct run with
     /// memory freeing). The resume comes from `apply` keyed by the run's token.
-    private func awaitRun(_ command: Command) async -> StepOutcome {
+    /// `notifiesStart` threads the `.daemonStarted` banner — see `runWithPortPrecheck`.
+    private func awaitRun(_ command: Command, notifiesStart: Bool = true) async -> StepOutcome {
         await withCheckedContinuation { continuation in
-            if let token = startRun(command), active[command.id]?.token == token {
+            if let token = startRun(command, notifiesStart: notifiesStart), active[command.id]?.token == token {
                 stepWaiters[token] = continuation
             } else {
                 continuation.resume(returning: .failed(code: -1))   // rejected (sudo daemon)
