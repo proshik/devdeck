@@ -127,7 +127,9 @@ devdeck/
 - `Command`: `id: UUID`, `name`, `command: String`, `workingDirectory: String?`,
   `isDaemon`, `needsSudo`, `env: [String:String]`, plus `watchdogEnabled`, `port: Int?`,
   `routeThroughProxy`, `openInTerminal`, `keepTerminalOpen`, `promptForDirectory`,
-  `appsToQuit: [AppRef]`.
+  `appsToQuit: [AppRef]`, `maxWatchdogRestarts: Int?` (watchdog restart limit; nil → the policy
+  default) and `legacyCommandString: String?` (the command line before the migration rewrote it —
+  used only to adopt a daemon that survived the app update).
 - `Chain`: `id: UUID`, `name`, `commandIDs: [UUID]`, `stopOnError: Bool`.
 - `ProxyShare` (host side): `port`, `authEnabled`, `username`, `serviceName`, `engine`
   (`builtIn` / `gost`). Password → Keychain.

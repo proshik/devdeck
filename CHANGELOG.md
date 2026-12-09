@@ -143,6 +143,14 @@ versioning follows [SemVer](https://semver.org/).
   close/minimise/zoom buttons — it looked like a rendering glitch cutting the buttons in half.
   The main window now sets `titlebarSeparatorStyle = .none`; it separated nothing (the sidebar
   keeps its own divider above the pinned Proxy/Settings buttons).
+- **The remote-proxy tunnel survives a network drop or a Mac sleep.** The generated `ssh -N -D`
+  command now carries keepalives (`ServerAliveInterval`/`ServerAliveCountMax`, plus
+  `ExitOnForwardFailure` and `ConnectTimeout`): on a dead TCP ssh notices and exits by itself in
+  ~45 s instead of hanging alive forever, and the watchdog — which only sees process death —
+  restarts it. Existing legacy tunnel commands are migrated in place on launch (conservatively:
+  a command with your own edits is left untouched), and a tunnel that survived the app update is
+  adopted via its pre-migration command line and restarted once, so the keepalives actually apply
+  instead of surfacing as a port conflict.
 
 ### Added
 - **Editing a remote proxy.** The Proxy page's remote (SSH) proxies gained an edit sheet — name,
@@ -191,6 +199,9 @@ versioning follows [SemVer](https://semver.org/).
   orange hint line appears under the metrics —
   minikube's kubelet ships with image GC and eviction disabled, so nothing else will react before
   the disk hits 100%.
+- **A mini proxy indicator (⇄) on the tray icon** — pinned to the glyph's bottom-left corner.
+  Hidden with no active proxy, full-strength while the proxy is live, dimmed when it is selected
+  but unreachable.
 - **Remote proxy (VDS over SSH)** — route flagged commands through a VDS reachable over SSH, with
   nothing installed on it but `sshd`. DevDeck holds an `ssh -N -D` dynamic-SOCKS tunnel (created as
   a regular, editable deck command) plus a local **bridge** — the built-in engine dialing targets
@@ -212,6 +223,10 @@ versioning follows [SemVer](https://semver.org/).
   build and never came back, and the per-run peak and the 90% warning were noise. The new figure
   has the same meaning as the minikube line, and the `colima --memory` hint in the run summary
   is grounded again. Host-side effects remain visible in Pressure / Swap.
+- The proxy daemons' watchdog (the ssh tunnel, the bridge, the gost listener) now retries **12
+  times** — 2/3/5 s, then 30-second pauses, ~6–7 minutes of outage coverage — instead of giving up
+  after 3 attempts in ~10 seconds, which is shorter than the network drop a tunnel should outlive.
+  Ordinary daemons are unchanged.
 - The per-command flag is now **"Route through the active proxy"** (was "Route through the LAN
   proxy"). Behaviour is unchanged — the old wording made the remote/VDS proxy look unsupported.
 - The `dp` shell helper honors a network-independent scope (`DEVDECK_PROXY_LAN=*`) for loopback
