@@ -3,8 +3,8 @@ import AppKit
 /// Menu bar icon: a mini "control panel" (console frame + horizontal faders).
 /// Drawn in code → crisp at any size; `isTemplate` → adapts to light/dark menu bar appearance.
 enum TrayIcon {
-    /// Glyph side in points.
-    private static let glyphSize: CGFloat = 18
+    /// Glyph side in points. The proxy ⇄ overlay is pinned to this box's bottom-left corner.
+    static let glyphSize: CGFloat = 18
 
     static func image() -> NSImage {
         let size = NSSize(width: glyphSize, height: glyphSize)
@@ -42,6 +42,55 @@ enum TrayIcon {
             return true
         }
         image.isTemplate = true
+        return image
+    }
+
+    /// Mini "traffic goes through a middleman" glyph: two opposing horizontal arrows (⇄).
+    /// Drawn in code like the main glyph → crisp at 9 pt, where a font-drawn character turns
+    /// to mush. Template → follows the menu bar appearance like the glyph under it.
+    static func proxyGlyph() -> NSImage {
+        let size = NSSize(width: 9, height: 9)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let line: CGFloat = 1
+            // Arrowheads are tiny filled triangles; the shafts stop short of them.
+            let head: CGFloat = 2.6
+            let shaftInset = head - line / 2
+
+            NSColor.black.setFill()
+            NSColor.black.setStroke()
+
+            // Top arrow → (right): shaft + head at the right edge.
+            let topY = rect.maxY - 2.5
+            let topShaft = NSBezierPath()
+            topShaft.move(to: NSPoint(x: rect.minX, y: topY))
+            topShaft.line(to: NSPoint(x: rect.maxX - shaftInset, y: topY))
+            topShaft.lineWidth = line
+            topShaft.stroke()
+            let topHead = NSBezierPath()
+            topHead.move(to: NSPoint(x: rect.maxX, y: topY))
+            topHead.line(to: NSPoint(x: rect.maxX - head, y: topY + head / 2))
+            topHead.line(to: NSPoint(x: rect.maxX - head, y: topY - head / 2))
+            topHead.close()
+            topHead.fill()
+
+            // Bottom arrow ← (left): mirrored.
+            let bottomY = rect.minY + 2.5
+            let bottomShaft = NSBezierPath()
+            bottomShaft.move(to: NSPoint(x: rect.maxX, y: bottomY))
+            bottomShaft.line(to: NSPoint(x: rect.minX + shaftInset, y: bottomY))
+            bottomShaft.lineWidth = line
+            bottomShaft.stroke()
+            let bottomHead = NSBezierPath()
+            bottomHead.move(to: NSPoint(x: rect.minX, y: bottomY))
+            bottomHead.line(to: NSPoint(x: rect.minX + head, y: bottomY + head / 2))
+            bottomHead.line(to: NSPoint(x: rect.minX + head, y: bottomY - head / 2))
+            bottomHead.close()
+            bottomHead.fill()
+
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Proxy"
         return image
     }
 }

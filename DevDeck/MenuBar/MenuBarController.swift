@@ -17,6 +17,18 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private var appearanceBinding: PopoverAppearanceBinding?
     private var engineTimer: Timer?
 
+    /// Mini ⇄ pinned to the glyph's bottom-left corner: an active proxy is in play. Dimmed, not
+    /// hidden, when the proxy is selected but not live — "selected but down" is a state worth
+    /// seeing, unlike "no proxy at all".
+    private let proxyView: NSImageView = {
+        let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 9, height: 9))
+        view.image = TrayIcon.proxyGlyph()
+        view.isHidden = true
+        return view
+    }()
+
+    private let proxyManager: ProxyManager
+
     init(store: CommandStore, manager: ProcessManager, appModel: AppModel,
          updateController: UpdateController, proxyManager: ProxyManager, claudeTabs: ClaudeTabsModel,
          energy: EnergyModel, engine: EngineModel, awake: AwakeModel, monitoring: DeckMonitoringModel,
@@ -30,6 +42,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         self.appModel = appModel
         self.monitoring = monitoring
         self.clipboard = clipboard ?? ClipboardModel()
+        self.proxyManager = proxyManager
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.popover = popover
         super.init()
@@ -65,10 +78,27 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             button.action = #selector(togglePopover)
             button.target = self
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+
+            // The ⇄ is pinned to the glyph box's bottom-left corner via constraints, so it
+            // resolves at layout time (button.bounds isn't final yet during init) and follows
+            // the glyph if its size ever changes.
+            let p = proxyView.frame.width
+            let half = TrayIcon.glyphSize / 2
+            proxyView.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(proxyView)
+            NSLayoutConstraint.activate([
+                proxyView.widthAnchor.constraint(equalToConstant: p),
+                proxyView.heightAnchor.constraint(equalToConstant: p),
+                proxyView.leadingAnchor.constraint(equalTo: button.centerXAnchor, constant: -half),
+                proxyView.bottomAnchor.constraint(equalTo: button.centerYAnchor, constant: half),
+            ])
         }
 
-        // Engine detection is subprocess-free and feeds the panel labels and probe gates; the
-        // icon itself stays a plain template glyph (no status dots, decision 2026-11-21).
+        observeProxyState()
+
+        // Engine detection is subprocess-free and feeds the panel labels and probe gates; it adds
+        // no status marks of its own to the icon (decision 2026-11-21) — the ⇄ above is the only
+        // overlay, and it reports the proxy, not the engine.
         engineTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -87,6 +117,37 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         monitoring.begin(monitoringReader)
     }
     func popoverDidClose(_ notification: Notification) { monitoring.end(monitoringReader) }
+
+    /// Re-arm an observation of the active proxy — the same `withObservationTracking` pattern
+    /// `ProxyManager.observeSettings` uses. Reading `activeProxy?.isLive` inside the block tracks
+    /// everything the indicator depends on at once: the store's selection settings, the discovered
+    /// list and the remote daemons' run states are all `@Observable`, so any of them re-fires.
+    /// Cannot recurse: the refresh only touches the overlay view, never observed state.
+    private func observeProxyState() {
+        withObservationTracking { [proxyManager] in
+            _ = proxyManager.activeProxy?.isLive
+        } onChange: { [weak self] in
+            // onChange fires BEFORE the value is applied — read it back on the next main-actor hop.
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshProxyIndicator()
+                self.observeProxyState()
+            }
+        }
+    }
+
+    private func refreshProxyIndicator() {
+        switch proxyManager.activeProxy {
+        case nil:
+            proxyView.isHidden = true
+        case .some(let proxy) where proxy.isLive:
+            proxyView.isHidden = false
+            proxyView.alphaValue = 1
+        case .some:
+            proxyView.isHidden = false
+            proxyView.alphaValue = 0.4
+        }
+    }
 
     @objc private func togglePopover() {
         if let event = NSApp.currentEvent,
