@@ -23,6 +23,10 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private let proxyView: NSImageView = {
         let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 9, height: 9))
         view.image = TrayIcon.proxyGlyph()
+        // A template image is a mask — the color comes from the HOST, and unlike NSButton a
+        // plain NSImageView does not tint it on its own. .labelColor is dynamic, so the ⇄
+        // follows the menu bar appearance (light/dark) like the glyph under it.
+        view.contentTintColor = .labelColor
         view.isHidden = true
         return view
     }()

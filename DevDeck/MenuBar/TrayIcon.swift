@@ -47,7 +47,10 @@ enum TrayIcon {
 
     /// Mini "traffic goes through a middleman" glyph: two opposing horizontal arrows (⇄).
     /// Drawn in code like the main glyph → crisp at 9 pt, where a font-drawn character turns
-    /// to mush. Template → follows the menu bar appearance like the glyph under it.
+    /// to mush. Template — but a template is only a MASK: the actual color comes from the
+    /// hosting view's `contentTintColor` (the MenuBarController's image view sets `.labelColor`),
+    /// which is what makes it follow the menu bar appearance. An NSImageView does not tint a
+    /// template automatically the way an NSButton does.
     static func proxyGlyph() -> NSImage {
         let size = NSSize(width: 9, height: 9)
         let image = NSImage(size: size, flipped: false) { rect in
