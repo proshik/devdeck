@@ -253,11 +253,11 @@ final class ProcessManagerWatchdogTests: XCTestCase {
     func testDefaultStabilityWindows() {
         // Ordinary daemons keep the 10 s semantics (a daemon stable for 10 s is stable). Proxy
         // daemons get the extended window: it must cover the worst unhealthy-attempt lifetime —
-        // ConnectTimeout (10 s) × addresses (~20–30 s with DNS) plus the keepalive death
-        // (15 s × 3 = 45 s) — with margin; an attempt alive at 90 s is healthy by construction
-        // (ssh would already have died of keepalives otherwise).
+        // DNS is unbounded (~15–30 s), ConnectTimeout (10 s) applies per address (3–4 addresses
+        // → 30–40 s), and the keepalive death adds ~45 s — worst case ~90–115 s. An attempt
+        // alive at 120 s is healthy by construction: ssh would already have died of keepalives.
         XCTAssertEqual(SupervisionPolicy().stabilityWindow, .seconds(10))
-        XCTAssertGreaterThanOrEqual(SupervisionPolicy().extendedStabilityWindow, .seconds(90))
+        XCTAssertGreaterThanOrEqual(SupervisionPolicy().extendedStabilityWindow, .seconds(120))
     }
 
     func testStabilityWindowResolutionFollowsTheCommand() {
@@ -326,8 +326,8 @@ final class ProcessManagerWatchdogTests: XCTestCase {
 
     func testFailureCounterSurvivesAttemptsThatDieInsideTheStabilityWindow() async throws {
         // The black-hole shape in fast time: every attempt lives 100 ms — longer than the base
-        // restart delays, but INSIDE the extended stability window (a real tunnel: a ~45–75 s
-        // attempt inside the 90 s window). The counter must then grow to the limit and give up;
+        // restart delays, but INSIDE the extended stability window (a real tunnel: a ~90–115 s
+        // attempt inside the 120 s window). The counter must then grow to the limit and give up;
         // a reset here would restart the tunnel forever.
         let fake = FakeCommandRunner()
         var c = daemon()

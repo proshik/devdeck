@@ -49,11 +49,12 @@ struct RemoteProxy: Codable, Equatable, Identifiable {
 
     /// Watchdog restart budget for the proxy daemons. The base policy (2s, 3s, 5s) gives up in
     /// ~10 s — shorter than a Wi-Fi outage or a slow VPN reconnect, so a tunnel that outlived the
-    /// outage would stay dead until a manual restart. 12 attempts stretch the tail with
-    /// `extendedRestartDelay` (30 s) pauses: give-up stays reachable in both regimes — ~6–7
-    /// minutes when attempts die instantly (connection refused), ~13–16 when each attempt burns
-    /// its full black-hole lifetime (~45–75 s, matched by the extended stability window) — after
-    /// which the usual give-up notification fires.
+    /// outage would stay dead until a manual restart. 12 attempts stretch the tail: 3 base
+    /// pauses (2+3+5 s) plus 9 extended `extendedRestartDelay` (30 s) pauses ≈ 4 min 40 s of
+    /// pure waiting, plus the attempts' own lifetimes — give-up lands ~5 minutes after the
+    /// first death when attempts die instantly (connection refused), ~14–20 minutes when each
+    /// attempt also burns a black-hole lifetime (~45–75 s) — after which the usual give-up
+    /// notification fires.
     static let tunnelWatchdogRestarts = 12
 
     /// The tunnel command line as generated before keepalives existed. Migration anchor: only a

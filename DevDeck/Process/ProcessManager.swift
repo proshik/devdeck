@@ -13,14 +13,15 @@ struct SupervisionPolicy: Sendable {
     var stabilityWindow: Duration = .seconds(10)
     /// The stability window for commands with a restart budget (`maxWatchdogRestarts != nil` —
     /// the proxy daemons: tunnel, bridge, gost). A black-holed tunnel attempt lives far longer
-    /// than the ordinary window: a slow connect burns `ConnectTimeout` (10 s) per address —
-    /// ~20–30 s with DNS — and a peer that drops silently is noticed only by the keepalives,
-    /// `ServerAliveInterval (15) × ServerAliveCountMax (3)` = 45 s; worst case ~65–75 s. The
-    /// window must exceed that, or the reset fires mid-attempt and the give-up limit is never
-    /// reached (the tunnel restarts forever). 90 s covers the worst case with margin — and an
-    /// attempt that survives it is healthy by construction: ssh would already have died of
+    /// than the ordinary window, and none of its phases is bounded by `ConnectTimeout` alone:
+    /// DNS is unbounded (~15–30 s on a broken network), `ConnectTimeout` (10 s) applies PER
+    /// ADDRESS — 3–4 addresses burn 30–40 s — and a peer that drops silently is noticed only by
+    /// the keepalives, ~45 s (`ServerAliveInterval 15 × ServerAliveCountMax 3`). Worst case
+    /// ~90–115 s; the window must exceed that, or the reset fires mid-attempt and the give-up
+    /// limit is never reached (the tunnel restarts forever). 120 s covers it with margin — an
+    /// attempt alive at 120 s is healthy by construction: ssh would already have died of
     /// keepalives otherwise.
-    var extendedStabilityWindow: Duration = .seconds(90)
+    var extendedStabilityWindow: Duration = .seconds(120)
     /// `isAlive` poll period for adopted daemons (they have no output stream).
     var adoptedPollInterval: Duration = .seconds(3)
     /// Port-free poll period after killing the occupant.
@@ -868,8 +869,8 @@ final class ProcessManager {
     }
 
     /// Reset the failure counter once the daemon has stayed up for its stability window —
-    /// `stabilityWindow(for:)`: 10 s for ordinary daemons, 90 s for proxy daemons (a black-holed
-    /// tunnel attempt lives ~45–75 s and must not look stable).
+    /// `stabilityWindow(for:)`: 10 s for ordinary daemons, 120 s for proxy daemons (a black-holed
+    /// tunnel attempt can live ~90–115 s and must not look stable).
     private func startStabilityTask(_ commandID: UUID, token: UUID) {
         stabilityTasks[commandID]?.cancel()
         guard let command = lastStarted[commandID] else { return }
