@@ -54,6 +54,36 @@ final class ProxyTunnelResilienceTests: XCTestCase {
         XCTAssertEqual(migrated.command,
                        "ssh -N -D 127.0.0.1:1080 \(Self.keepaliveOptions) root@host")
         XCTAssertEqual(migrated.maxWatchdogRestarts, RemoteProxy.tunnelWatchdogRestarts)
+        XCTAssertEqual(migrated.legacyCommandString, legacy.command,
+                       "the adopter needs the pre-migration line to find the surviving process")
+    }
+
+    func testMigrationPreservesUserFields() throws {
+        // The migration is conservative: everything but the line, the watchdog limit and the
+        // adoption alias stays exactly as the user configured it.
+        let remote = RemoteProxy(name: "vds", socksPort: 1080)
+        let legacy = Command(id: UUID(), name: "Tunnel vds",
+                             command: "ssh -N -D 127.0.0.1:1080 root@host",
+                             workingDirectory: "/Users/x/work",
+                             isDaemon: true,
+                             env: ["SSH_AUTH_SOCK": "/custom/agent.sock"],
+                             watchdogEnabled: false,
+                             port: 1080,
+                             routeThroughProxy: true,
+                             keepTerminalOpen: true)
+
+        let migrated = try XCTUnwrap(remote.migrateLegacyTunnelCommand(legacy))
+
+        XCTAssertEqual(migrated.env, ["SSH_AUTH_SOCK": "/custom/agent.sock"])
+        XCTAssertEqual(migrated.workingDirectory, "/Users/x/work")
+        XCTAssertFalse(migrated.watchdogEnabled, "a user-disabled watchdog stays disabled")
+        XCTAssertTrue(migrated.routeThroughProxy)
+        XCTAssertTrue(migrated.keepTerminalOpen)
+        XCTAssertEqual(migrated.port, 1080)
+        XCTAssertEqual(migrated.command,
+                       "ssh -N -D 127.0.0.1:1080 \(Self.keepaliveOptions) root@host")
+        XCTAssertEqual(migrated.maxWatchdogRestarts, RemoteProxy.tunnelWatchdogRestarts)
+        XCTAssertEqual(migrated.legacyCommandString, legacy.command)
     }
 
     func testAlreadyMigratedCommandIsLeftAlone() {
@@ -86,11 +116,12 @@ final class ProxyTunnelResilienceTests: XCTestCase {
 
     // MARK: - Decoding resilience
 
-    func testCommandWithoutTheNewFieldDecodesToNil() throws {
-        // A config written by an older DevDeck carries no maxWatchdogRestarts — it must decode.
+    func testCommandWithoutTheNewFieldsDecodeToNil() throws {
+        // A config written by an older DevDeck carries neither new field — it must decode.
         let json = #"{"name": "pf", "command": "kubectl port-forward svc/x 8080:80"}"#
         let command = try JSONDecoder().decode(Command.self, from: Data(json.utf8))
         XCTAssertNil(command.maxWatchdogRestarts)
+        XCTAssertNil(command.legacyCommandString)
     }
 
     func testMaxWatchdogRestartsRoundTrips() throws {
@@ -148,6 +179,7 @@ final class CommandStoreTunnelMigrationTests: XCTestCase {
                        "ssh -N -D 127.0.0.1:1080 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
                            + " -o ExitOnForwardFailure=yes -o ConnectTimeout=10 root@host")
         XCTAssertEqual(migrated.maxWatchdogRestarts, RemoteProxy.tunnelWatchdogRestarts)
+        XCTAssertEqual(migrated.legacyCommandString, legacy.command)
 
         // The file is NOT rewritten — the migration is in-memory until the next natural save.
         let raw = try String(contentsOf: configURL, encoding: .utf8)

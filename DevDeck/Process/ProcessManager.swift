@@ -830,10 +830,18 @@ final class ProcessManager {
     /// ORPHANED process (reparented to launchd) with the same command. Matching by command is
     /// robust to legacy orphans and crashes (doesn't depend on a saved PID). The one found is
     /// shown as `daemonRunning` ("adopted"); stop kills its subtree and frees the port.
+    ///
+    /// A migrated command also probes its `legacyCommandString`: the surviving process was
+    /// launched BEFORE the migration rewrote the line, so without the second probe the update
+    /// would orphan-match nothing and surface a live tunnel as a port conflict.
     func adoptSurvivingDaemons(commands: [UUID: Command]) {
         for command in commands.values where command.isDaemon {
             guard states[command.id] == nil, adoptedPIDs[command.id] == nil else { continue }
-            guard let pid = reaper.findOrphan(matchingCommand: command.command) else { continue }
+            var pid = reaper.findOrphan(matchingCommand: command.command)
+            if pid == nil, let legacy = command.legacyCommandString, legacy != command.command {
+                pid = reaper.findOrphan(matchingCommand: legacy)
+            }
+            guard let pid else { continue }
             states[command.id] = .daemonRunning
             adoptedPIDs[command.id] = pid
             lastStarted[command.id] = command

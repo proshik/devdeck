@@ -49,6 +49,52 @@ final class ProcessManagerAdoptionTests: XCTestCase {
         XCTAssertNil(m.states[c.id])
     }
 
+    // MARK: adoption via the pre-migration command string
+
+    func testAdoptsViaLegacyStringWhenCurrentStringFindsNothing() {
+        // A migrated tunnel: the surviving ssh was launched with the OLD line, so only the
+        // legacy probe can find it. Current string is tried first, legacy second.
+        let reaper = FakeDaemonReaper()
+        let notifier = FakeNotifier()
+        var c = daemon(name: "Tunnel vds")
+        c.command = "ssh -N -D 127.0.0.1:1080 -o ServerAliveInterval=15 root@host"
+        c.legacyCommandString = "ssh -N -D 127.0.0.1:1080 root@host"
+        reaper.orphanByCommand[c.legacyCommandString!] = 9001
+        let m = ProcessManager(runner: FakeCommandRunner(), notifier: notifier, reaper: reaper)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+
+        XCTAssertEqual(m.states[c.id], .daemonRunning, "the pre-update tunnel must be adopted")
+        XCTAssertEqual(reaper.probedCommands, [c.command, c.legacyCommandString!],
+                       "current string first, legacy second")
+        XCTAssertEqual(notifier.posted, [.daemonAdopted(name: "Tunnel vds")])
+    }
+
+    func testLegacyStringNotProbedWhenCurrentCommandMatches() {
+        let reaper = FakeDaemonReaper()
+        var c = daemon()
+        c.legacyCommandString = "kubectl port-forward OLD"
+        reaper.orphanByCommand[c.command] = 9001
+        let m = ProcessManager(runner: FakeCommandRunner(), reaper: reaper)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+
+        XCTAssertEqual(m.states[c.id], .daemonRunning)
+        XCTAssertEqual(reaper.probedCommands, [c.command],
+                       "the legacy probe only runs when the current string finds nothing")
+    }
+
+    func testCommandWithoutLegacyStringProbesOnlyItsOwnCommand() {
+        let reaper = FakeDaemonReaper()   // no orphans at all
+        let c = daemon()                  // no legacyCommandString
+        let m = ProcessManager(runner: FakeCommandRunner(), reaper: reaper)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+
+        XCTAssertNil(m.states[c.id])
+        XCTAssertEqual(reaper.probedCommands, [c.command], "unchanged behavior — a single probe")
+    }
+
     // MARK: stopping an adopted daemon
 
     func testStopAdoptedDaemonKillsTreeAndFreesState() {

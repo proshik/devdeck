@@ -64,14 +64,19 @@ struct RemoteProxy: Codable, Equatable, Identifiable {
     /// Upgrade a pre-keepalive tunnel command to the current shape. Returns nil unless the command
     /// is byte-for-byte the old generated template (so user edits survive) AND its SOCKS port
     /// matches this proxy's — a mismatch means the command belongs to some other setup.
-    /// Pure and static so the store can apply it during decode and tests can exercise it directly.
+    ///
+    /// The migration is conservative: it starts from a COPY of the input and touches only the
+    /// command line, the watchdog limit and the `legacyCommandString` alias the adopter probes —
+    /// everything the user customized (env, working directory, the watchdog toggle, …) is kept
+    /// as-is. Pure and static so the store can apply it during decode and tests can exercise it
+    /// directly.
     func migrateLegacyTunnelCommand(_ command: Command) -> Command? {
         guard let match = command.command.firstMatch(of: Self.legacyTunnelCommandPattern),
               Int(match.1) == socksPort else { return nil }
-        var migrated = makeTunnelCommand(destination: String(match.2))
-        migrated.id = command.id          // the link `tunnelCommandID` holds must survive
-        migrated.name = command.name      // the user may have renamed it
+        var migrated = command
+        migrated.command = makeTunnelCommand(destination: String(match.2)).command
         migrated.maxWatchdogRestarts = Self.tunnelWatchdogRestarts
+        migrated.legacyCommandString = command.command
         return migrated
     }
 

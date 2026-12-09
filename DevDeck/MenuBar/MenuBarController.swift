@@ -134,6 +134,10 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
                 self.observeProxyState()
             }
         }
+        // Tracking only fires on FUTURE mutations — sync the view to the state as it already
+        // stands (e.g. a proxy that died while the app was closed). Reading observed state here
+        // is safe: the refresh mutates nothing observable, so it cannot re-trigger onChange.
+        refreshProxyIndicator()
     }
 
     private func refreshProxyIndicator() {

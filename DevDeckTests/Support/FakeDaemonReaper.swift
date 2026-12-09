@@ -10,9 +10,12 @@ final class FakeDaemonReaper: DaemonReaper {
     var alivePIDs: Set<Int32> = []
     private(set) var killed: [Int32] = []
     private(set) var forceKilled: [Int32] = []
+    /// Every needle ever probed, in order — asserts WHICH strings adoption searched by.
+    private(set) var probedCommands: [String] = []
 
     func findOrphan(matchingCommand command: String) -> Int32? {
-        orphanByCommand[command]
+        probedCommands.append(command)
+        return orphanByCommand[command]
     }
 
     func killTree(pid: Int32) { killed.append(pid) }
