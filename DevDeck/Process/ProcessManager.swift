@@ -833,15 +833,25 @@ final class ProcessManager {
     ///
     /// A migrated command also probes its `legacyCommandString`: the surviving process was
     /// launched BEFORE the migration rewrote the line, so without the second probe the update
-    /// would orphan-match nothing and surface a live tunnel as a port conflict.
+    /// would orphan-match nothing and surface a live tunnel as a port conflict. A legacy match
+    /// also means the survivor still RUNS the old line — keepalives and all — so instead of
+    /// adopting it as-is it is killed and the migrated command started once in its place
+    /// (`restartLegacyAdopted`); the watchdog arms through the persisted flag, as with any start.
     func adoptSurvivingDaemons(commands: [UUID: Command]) {
         for command in commands.values where command.isDaemon {
             guard states[command.id] == nil, adoptedPIDs[command.id] == nil else { continue }
             var pid = reaper.findOrphan(matchingCommand: command.command)
-            if pid == nil, let legacy = command.legacyCommandString, legacy != command.command {
-                pid = reaper.findOrphan(matchingCommand: legacy)
+            var matchedLegacy = false
+            if pid == nil, let legacy = command.legacyCommandString, legacy != command.command,
+               let legacyPID = reaper.findOrphan(matchingCommand: legacy) {
+                pid = legacyPID
+                matchedLegacy = true
             }
             guard let pid else { continue }
+            if matchedLegacy {
+                restartLegacyAdopted(command, orphanPID: pid)
+                continue
+            }
             states[command.id] = .daemonRunning
             adoptedPIDs[command.id] = pid
             lastStarted[command.id] = command
@@ -855,6 +865,38 @@ final class ProcessManager {
             notifier.post(.daemonAdopted(name: command.name))
         }
         startAdoptedWatchdogPollIfNeeded()
+    }
+
+    /// A daemon matched only by its pre-migration line still RUNS the old command — for a
+    /// migrated tunnel, one without keepalives, so silent-death recovery would not apply to it
+    /// until its natural death. Kill the survivor and start the migrated command once, borrowing
+    /// the conflict resolver's kill-and-wait so the new bind doesn't race the old socket. A port
+    /// that never frees surfaces through the EXISTING path: the start fails on the occupied port
+    /// and the reactive check raises the conflict panel. No user notification — the log and the
+    /// row flipping to running tell the story.
+    private func restartLegacyAdopted(_ command: Command, orphanPID: Int32) {
+        DiagnosticLog.shared.log(
+            "Adopted pre-update daemon “\(command.name)” — restarting once to apply the migrated command")
+        states[command.id] = .running   // spinner over the kill-and-wait window; startRun re-sets it
+        reaper.killTree(pid: orphanPID)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let port = command.port {
+                var freed = await self.awaitPortFree(port)
+                if !freed {
+                    DiagnosticLog.shared.log(
+                        "Port \(port) still occupied after SIGTERM — escalating to SIGKILL (PID \(orphanPID))",
+                        level: .warn)
+                    self.reaper.forceKillTree(pid: orphanPID)
+                    freed = await self.awaitPortFree(port)
+                }
+            }
+            // The world may have moved during the wait (a manual start, a second adoption pass) —
+            // proceed only if the command is still in the restart window marked above.
+            guard self.states[command.id] == .running,
+                  self.active[command.id] == nil, self.adoptedPIDs[command.id] == nil else { return }
+            self.startRun(command)
+        }
     }
 
     // MARK: for the exit dialog (Stage 5)
