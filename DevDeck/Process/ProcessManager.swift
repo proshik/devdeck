@@ -6,13 +6,21 @@ import Observation
 struct SupervisionPolicy: Sendable {
     /// Pauses before consecutive restart attempts; the count is the attempt limit.
     var restartDelays: [Duration] = [.seconds(2), .seconds(3), .seconds(5)]
-    /// `daemonRunning` held this long → the failure counter resets. Must EXCEED the worst-case
-    /// lifetime of a failing attempt: a black-holed tunnel (firewall, a dead VDS behind a NAT)
-    /// dies of its `ConnectTimeout` (10 s) plus spawn/DNS, and a window shorter than that fires
-    /// while the attempt still looks alive — resetting the counter between every attempt, so the
-    /// give-up limit is never reached and the tunnel restarts forever. 15 s covers the 10 s
-    /// timeout with spawn/DNS to spare.
-    var stabilityWindow: Duration = .seconds(15)
+    /// `daemonRunning` held this long → the failure counter resets (ordinary daemons). A window
+    /// shorter than an attempt's lifetime fires while the attempt still looks alive — resetting
+    /// the counter between every attempt, so a give-up limit is never reached. Proxy daemons get
+    /// `extendedStabilityWindow` instead — see `stabilityWindow(for:)`.
+    var stabilityWindow: Duration = .seconds(10)
+    /// The stability window for commands with a restart budget (`maxWatchdogRestarts != nil` —
+    /// the proxy daemons: tunnel, bridge, gost). A black-holed tunnel attempt lives far longer
+    /// than the ordinary window: a slow connect burns `ConnectTimeout` (10 s) per address —
+    /// ~20–30 s with DNS — and a peer that drops silently is noticed only by the keepalives,
+    /// `ServerAliveInterval (15) × ServerAliveCountMax (3)` = 45 s; worst case ~65–75 s. The
+    /// window must exceed that, or the reset fires mid-attempt and the give-up limit is never
+    /// reached (the tunnel restarts forever). 90 s covers the worst case with margin — and an
+    /// attempt that survives it is healthy by construction: ssh would already have died of
+    /// keepalives otherwise.
+    var extendedStabilityWindow: Duration = .seconds(90)
     /// `isAlive` poll period for adopted daemons (they have no output stream).
     var adoptedPollInterval: Duration = .seconds(3)
     /// Port-free poll period after killing the occupant.
@@ -23,6 +31,12 @@ struct SupervisionPolicy: Sendable {
     /// `maxWatchdogRestarts` (proxy tunnels) keep retrying through a long outage at this cadence.
     /// Declared last so the memberwise init stays append-only for existing call sites.
     var extendedRestartDelay: Duration = .seconds(30)
+
+    /// The window for a specific command: proxy daemons (a restart budget is set) get the
+    /// extended one — an ordinary window would reset their counter mid-attempt.
+    func stabilityWindow(for command: Command) -> Duration {
+        command.maxWatchdogRestarts != nil ? extendedStabilityWindow : stabilityWindow
+    }
 }
 
 /// State machine for running commands and chains. `@MainActor @Observable`:
@@ -815,10 +829,13 @@ final class ProcessManager {
         }
     }
 
-    /// Reset the failure counter once the daemon has stayed up for the stability window.
+    /// Reset the failure counter once the daemon has stayed up for its stability window —
+    /// `stabilityWindow(for:)`: 10 s for ordinary daemons, 90 s for proxy daemons (a black-holed
+    /// tunnel attempt lives ~45–75 s and must not look stable).
     private func startStabilityTask(_ commandID: UUID, token: UUID) {
         stabilityTasks[commandID]?.cancel()
-        let window = policy.stabilityWindow
+        guard let command = lastStarted[commandID] else { return }
+        let window = policy.stabilityWindow(for: command)
         stabilityTasks[commandID] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: window)
             guard let self, !Task.isCancelled else { return }

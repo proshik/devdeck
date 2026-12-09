@@ -224,9 +224,12 @@ versioning follows [SemVer](https://semver.org/).
   has the same meaning as the minikube line, and the `colima --memory` hint in the run summary
   is grounded again. Host-side effects remain visible in Pressure / Swap.
 - The proxy daemons' watchdog (the ssh tunnel, the bridge, the gost listener) now retries **12
-  times** — 2/3/5 s, then 30-second pauses, ~6–7 minutes of outage coverage — instead of giving up
-  after 3 attempts in ~10 seconds, which is shorter than the network drop a tunnel should outlive.
-  Ordinary daemons are unchanged.
+  times** — 2/3/5 s, then 30-second pauses — instead of giving up after 3 attempts in ~10 seconds,
+  which is shorter than the network drop a tunnel should outlive. Give-up stays reachable: ~6–7
+  minutes of outage coverage when attempts die instantly, ~13–16 when each attempt burns its full
+  black-hole lifetime. Their stability window is sized for the tunnel too: an attempt must stay up
+  **90 s** before the failure counter resets (ordinary daemons: 10 s, unchanged) — a black-holed
+  attempt lives ~45–75 s and must not look "stable".
 - The per-command flag is now **"Route through the active proxy"** (was "Route through the LAN
   proxy"). Behaviour is unchanged — the old wording made the remote/VDS proxy look unsupported.
 - The `dp` shell helper honors a network-independent scope (`DEVDECK_PROXY_LAN=*`) for loopback
