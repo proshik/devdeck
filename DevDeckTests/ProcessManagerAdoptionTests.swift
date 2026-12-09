@@ -8,6 +8,13 @@ final class ProcessManagerAdoptionTests: XCTestCase {
         Command(id: id, name: name, command: "kubectl port-forward svc/foo 30090:8080", isDaemon: true)
     }
 
+    /// A daemon with a known port — the shape whose fresh start goes through the proactive
+    /// port pre-check, where a stale stop flag would be consumed and cancel the start.
+    private func portDaemon() -> Command {
+        Command(id: UUID(), name: "pf", command: "kubectl port-forward svc/x 8080:80",
+                isDaemon: true, port: 8080)
+    }
+
     /// Millisecond port-free timeouts — the legacy-restart kill-and-wait runs in real time.
     private static let fastPolicy = SupervisionPolicy(
         restartDelays: [.milliseconds(40), .milliseconds(40), .milliseconds(40)],
@@ -155,6 +162,43 @@ final class ProcessManagerAdoptionTests: XCTestCase {
                       "an explicit stop during the window cancels the pending start")
         XCTAssertEqual(m.states[c.id], .idle)
         XCTAssertNil(m.portConflicts[c.id])
+
+        // The flag must die with its scenario: after the cancelled restart a fresh run starts —
+        // the consumed flag may not leak into it (the kill-and-wait task consumes the stop
+        // BEFORE its states guard, which an earlier stop had already dropped to .idle).
+        inspector.occupants[1080] = nil                    // the port is free for the fresh run
+        m.run(c)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        XCTAssertEqual(m.states[c.id], .running,
+                       "a fresh run after the cancelled restart is not eaten by the stale flag")
+    }
+
+    // MARK: - stop lifecycle (the flag must never outlive its scenario)
+
+    func testStopOnAnIdleOrFailedCommandLeavesNoFlagBehind() async throws {
+        // The proxy manager calls stop() on every save/deselect — for a command that is already
+        // down (never started, or failed/gave up earlier) that must be a no-op: a flag recorded
+        // here would never meet a terminal event and would cancel the NEXT fresh start instead
+        // (the pre-check consumes it before launching).
+        let fake = FakeCommandRunner()
+        let c = portDaemon()
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: FakeDaemonReaper(),
+                               portInspector: FakePortInspector(), policy: Self.fastPolicy)
+
+        m.stop(c.id)                                       // never started — the deselect shape
+        m.run(c)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        ctrl.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        ctrl.terminate(1)                                  // dies → .failed (no watchdog on this one)
+        await yieldUntil { m.states[c.id] == .failed(code: 1) }
+
+        m.stop(c.id)                                       // failed row — the save-over-a-dead-pair shape
+        m.run(c)
+        await sleepUntil { fake.startedCommandIDs.count == 2 }
+        XCTAssertEqual(m.states[c.id], .running,
+                       "the fresh start was not cancelled by a stale stop flag")
     }
 
     func testStopDuringPortPrecheckWindowCancelsTheStart() async throws {

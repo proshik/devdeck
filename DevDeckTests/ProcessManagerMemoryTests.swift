@@ -66,6 +66,39 @@ final class ProcessManagerMemoryTests: XCTestCase {
         XCTAssertEqual(m.states[c.id], .failed(code: 2))
     }
 
+    func testStopDuringTheQuitWindowOfARerunDoesNotStartOver() async throws {
+        // A stop landing in the app-quit window of a RE-RUN lands on the old run — the only
+        // stoppable thing — and the old run's terminal event consumes `stopRequested` for the
+        // user-stop classification. The pending start must still be cancelled when the quit
+        // returns: the user stopped the command, not merely its previous incarnation.
+        let runner = FakeCommandRunner()
+        let apps = FakeAppController()
+        apps.willQuit = ["com.chrome"]
+        let c = Command(id: UUID(), name: "build", command: "x", appsToQuit: [app("com.chrome", "Chrome")])
+        let m = ProcessManager(runner: runner, appController: apps)
+
+        apps.gateNextQuit()
+        m.run(c)                                                   // run 1: quit gated
+        await yieldUntil { apps.quitCalls.count == 1 }
+        apps.releaseQuit()
+        await yieldUntil { runner.controller(for: c.id) != nil }
+        try XCTUnwrap(runner.controller(for: c.id)).started()
+        await yieldUntil { m.states[c.id] == .running }
+
+        apps.gateNextQuit()
+        m.run(c)                                                   // run 2: its quit window opens (gated)
+        await yieldUntil { apps.quitCalls.count == 2 }
+        m.stop(c.id)                                               // lands on run 1 — the only live thing
+        await yieldUntil { m.states[c.id] == .idle }               // run 1's terminal event consumed the flag
+        apps.releaseQuit()
+
+        try await Task.sleep(for: .milliseconds(100))              // give the resumed launch task its chance
+        XCTAssertEqual(runner.startedCommandIDs.count, 1,
+                       "the stop during the quit window cancelled the pending start")
+        XCTAssertEqual(m.states[c.id], .idle)
+        XCTAssertTrue(apps.relaunchCalls.isEmpty)
+    }
+
     func testReRunMemoryCommandRelaunchesOnlyFromCurrentRun() async {
         let runner = FakeCommandRunner()
         runner.autoTerminateOnStopCode = nil   // terminate manually

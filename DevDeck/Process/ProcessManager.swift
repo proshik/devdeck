@@ -326,12 +326,22 @@ final class ProcessManager {
         //  a secondary case; the main use of the feature is finishing commands/chains.)
         let memoryToken = UUID()
         memoryTokens[command.id] = memoryToken
+        let hadLiveRun = active[command.id] != nil   // a re-run over a live run
         Task { @MainActor [weak self] in
             guard let self else { return }
             let closed = await self.quitApps(command.appsToQuit, for: command.id)
-            // A stop during the app-quit window must win over the pending start: awaitRun →
-            // startRun clears stopRequested unconditionally, so honor it here — no start, row
-            // at rest (the closed apps stay closed, as on the preemption path below).
+            // A stop during the quit window of a RE-RUN lands on the old run — the only
+            // stoppable thing — and the old run's .terminated consumes stopRequested for the
+            // user-stop classification. The user won either way: the flag is still here
+            // (termination in flight — leave it, the classification needs it) or the row is
+            // already at rest. Do not start over either.
+            if hadLiveRun, self.stopRequested.contains(command.id)
+                || (self.active[command.id] == nil && self.states[command.id] == .idle) {
+                return
+            }
+            // A stop during the quit window of a fresh start (spinner up, nothing running):
+            // the flag is addressed to this pending start — honor it, row at rest (the closed
+            // apps stay closed, as on the preemption path below).
             guard !self.stopRequested.contains(command.id) else {
                 self.stopRequested.remove(command.id)
                 self.states[command.id] = .idle
@@ -449,12 +459,23 @@ final class ProcessManager {
             states[commandID] = .idle
             return
         }
-        stopRequested.insert(commandID)
+        // Record the intent only when there is something to stop (a live run) or a pending start
+        // to cancel (the port pre-check's lsof, the legacy kill-and-wait, an appsToQuit start
+        // with its spinner up). A stop on an idle/failed row — the proxy manager fires these on
+        // every save/deselect over a pair that is already down — must be a no-op: a flag
+        // recorded here would never meet a terminal event and would cancel the NEXT fresh start
+        // instead. Clear a stale flag while we are at it.
+        if active[commandID] != nil || portPrecheckTokens[commandID] != nil
+            || states[commandID] == .running {
+            stopRequested.insert(commandID)
+        } else {
+            stopRequested.remove(commandID)
+        }
         active[commandID]?.stop()
-        // A .running marker with no handle and no adopted PID is the legacy-adoption restart's
-        // kill-and-wait window. There is nothing to stop yet — drop the stale spinner at once.
-        // (The port pre-check marks itself in `portPrecheckTokens` and drops its own spinner
-        // when it resumes; both pending-start paths honor `stopRequested` before launching.)
+        // A .running marker with no handle and no adopted PID is a pending automatic start (the
+        // legacy-adoption restart's kill-and-wait, or an appsToQuit start mid-quit). There is
+        // nothing to stop yet — drop the stale spinner at once; the pending start honors
+        // `stopRequested` when its task resumes.
         if active[commandID] == nil, portPrecheckTokens[commandID] == nil,
            states[commandID] == .running {
             states[commandID] = .idle
@@ -957,16 +978,17 @@ final class ProcessManager {
             }
             // The world may have moved during the wait (a manual start, a second adoption pass) —
             // proceed only if the command is still in the restart window marked above.
-            guard self.states[command.id] == .running,
-                  self.active[command.id] == nil, self.adoptedPIDs[command.id] == nil else { return }
             // An explicit stop during the window (the popover's stop button, a proxy deselect)
-            // could only record its intent — there was no handle to stop. It MUST win over the
-            // pending automatic start: honor it and leave the row at rest.
-            guard !self.stopRequested.contains(command.id) else {
-                self.stopRequested.remove(command.id)
+            // could only record its intent — there was no handle to stop. Consume it FIRST:
+            // stop() already dropped the stale spinner, so the states guard below would
+            // otherwise return and leak the flag into the next fresh start. If a manual run
+            // took over the row, the flag is that run's — leave it.
+            if self.active[command.id] == nil, self.stopRequested.remove(command.id) != nil {
                 self.states[command.id] = .idle
                 return
             }
+            guard self.states[command.id] == .running,
+                  self.active[command.id] == nil, self.adoptedPIDs[command.id] == nil else { return }
             self.runWithPortPrecheck(command, notifiesStart: false)
         }
     }
