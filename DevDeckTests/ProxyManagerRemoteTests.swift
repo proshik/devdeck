@@ -107,7 +107,9 @@ final class ProxyManagerRemoteTests: XCTestCase {
         XCTAssertEqual(remote.name, "vds")
         let tunnelID = remote.tunnelCommandID
         let command = tunnelID.flatMap { rig.store.commandsByID[$0] }
-        XCTAssertEqual(command?.command, "ssh -N -D 127.0.0.1:1080 user@vds")
+        XCTAssertEqual(command?.command,
+                       "ssh -N -D 127.0.0.1:1080 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+                           + " -o ExitOnForwardFailure=yes -o ConnectTimeout=10 user@vds")
         XCTAssertEqual(command?.isDaemon, true)
         XCTAssertEqual(command?.watchdogEnabled, true, "the tunnel must self-heal like any daemon")
         XCTAssertEqual(command?.port, 1080, "the occupied-port machinery guards the SOCKS port")

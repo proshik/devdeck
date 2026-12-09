@@ -23,10 +23,11 @@ final class ProcessManagerWatchdogTests: XCTestCase {
     private func makeManager(
         runner: FakeCommandRunner,
         notifier: FakeNotifier? = nil,
-        reaper: FakeDaemonReaper? = nil
+        reaper: FakeDaemonReaper? = nil,
+        policy: SupervisionPolicy = ProcessManagerWatchdogTests.fastPolicy
     ) -> ProcessManager {
         ProcessManager(runner: runner, notifier: notifier ?? FakeNotifier(), reaper: reaper ?? FakeDaemonReaper(),
-                       portInspector: FakePortInspector(), policy: Self.fastPolicy)
+                       portInspector: FakePortInspector(), policy: policy)
     }
 
     func testUnexpectedDeathRestartsWithoutStoppedBanner() async {
@@ -186,5 +187,64 @@ final class ProcessManagerWatchdogTests: XCTestCase {
         await sleepUntil { fake.startedCommandIDs.count == 1 }         // real relaunch
         fake.controller(for: c.id)!.started(pid: 7)
         await yieldUntil { m.states[c.id] == .daemonRunning }
+    }
+
+    // MARK: - Raised restart budget (maxWatchdogRestarts)
+
+    /// A two-attempt base schedule so the extended tail is easy to tell apart from it.
+    private static let shortBasePolicy = SupervisionPolicy(
+        restartDelays: [.milliseconds(40), .milliseconds(40)],
+        stabilityWindow: .milliseconds(150),
+        adoptedPollInterval: .milliseconds(30),
+        portFreePollInterval: .milliseconds(10),
+        portFreeTimeout: .milliseconds(100),
+        extendedRestartDelay: .milliseconds(40)
+    )
+
+    func testDefaultLimitStillGivesUpAfterTheBaseSchedule() async {
+        let fake = FakeCommandRunner()
+        let c = daemon()                                               // no maxWatchdogRestarts
+        fake.eagerScripts[c.id] = [.started(pid: 1), .terminated(exitCode: 1)]
+        let m = makeManager(runner: fake, policy: Self.shortBasePolicy)
+        m.run(c)
+
+        await sleepUntil { m.watchdogPhases[c.id] == .gaveUp }
+        XCTAssertEqual(fake.startedCommandIDs.count, 3, "initial start + 2 base restarts")
+    }
+
+    func testRaisedLimitKeepsRetryingPastTheBaseSchedule() async {
+        let fake = FakeCommandRunner()
+        let notifier = FakeNotifier()
+        var c = daemon()
+        c.maxWatchdogRestarts = 5
+        fake.eagerScripts[c.id] = [.started(pid: 1), .terminated(exitCode: 1)]
+        let m = makeManager(runner: fake, notifier: notifier, policy: Self.shortBasePolicy)
+
+        m.run(c)
+
+        await sleepUntil { m.watchdogPhases[c.id] == .gaveUp }
+        XCTAssertEqual(fake.startedCommandIDs.count, 6,
+                       "initial start + 5 restarts (2 on the base schedule, 3 on the extended delay)")
+        XCTAssertEqual(notifier.posted.filter { $0 == .watchdogGaveUp(name: "pf") }.count, 1)
+    }
+
+    func testExtendedDelayPacesRestartsAfterTheBaseScheduleIsExhausted() async {
+        let fake = FakeCommandRunner()
+        var c = daemon()
+        c.maxWatchdogRestarts = 4
+        fake.eagerScripts[c.id] = [.started(pid: 1), .terminated(exitCode: 1)]
+        var policy = Self.shortBasePolicy
+        policy.extendedRestartDelay = .milliseconds(400)               // clearly slower than the base
+        let m = makeManager(runner: fake, policy: policy)
+
+        m.run(c)
+        await sleepUntil { fake.startedCommandIDs.count == 3 }         // initial + both base restarts
+
+        try? await Task.sleep(for: .milliseconds(150))                 // several base delays' worth
+        XCTAssertEqual(fake.startedCommandIDs.count, 3,
+                       "attempt 3 must pace on extendedRestartDelay, not the base delays")
+
+        await sleepUntil { fake.startedCommandIDs.count == 4 }
+        await sleepUntil { m.watchdogPhases[c.id] == .gaveUp }
     }
 }

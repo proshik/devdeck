@@ -125,7 +125,10 @@ struct ProxyShare: Codable, Equatable {
             command: commandLine,
             isDaemon: true,
             watchdogEnabled: true,
-            port: port
+            port: port,
+            // Same outage coverage as the remote tunnel: the base schedule gives up in ~10 s,
+            // shorter than the network hiccups a proxy is supposed to ride out.
+            maxWatchdogRestarts: RemoteProxy.tunnelWatchdogRestarts
         )
     }
 

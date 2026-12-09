@@ -47,6 +47,34 @@ struct RemoteProxy: Codable, Equatable, Identifiable {
     /// Stable id for the synthetic bridge daemon — same reasoning as `ProxyShare.daemonID`.
     static let bridgeDaemonID = UUID(uuidString: "6057D9E0-0000-4000-8000-000000000002")!
 
+    /// Watchdog restart budget for the proxy daemons. The base policy (2s, 3s, 5s) gives up in
+    /// ~10 s — shorter than a Wi-Fi outage or a slow VPN reconnect, so a tunnel that outlived the
+    /// outage would stay dead until a manual restart. 12 attempts stretch the tail with
+    /// `extendedRestartDelay` (30 s) pauses: ~6–7 minutes of coverage, after which the usual
+    /// give-up notification fires.
+    static let tunnelWatchdogRestarts = 12
+
+    /// The tunnel command line as generated before keepalives existed. Migration anchor: only a
+    /// command matching this EXACT shape is auto-upgraded. The `(?!-)` guard requires a bare
+    /// destination after the port — the legacy template's shape. Anything starting with a dash
+    /// (the current generated options, or a user's own `-o …`/`-J …`) does not match, so user
+    /// edits survive and a re-apply can never duplicate the options.
+    static let legacyTunnelCommandPattern = /^ssh -N -D 127\.0\.0\.1:(\d+) (?!-)(.+)$/
+
+    /// Upgrade a pre-keepalive tunnel command to the current shape. Returns nil unless the command
+    /// is byte-for-byte the old generated template (so user edits survive) AND its SOCKS port
+    /// matches this proxy's — a mismatch means the command belongs to some other setup.
+    /// Pure and static so the store can apply it during decode and tests can exercise it directly.
+    func migrateLegacyTunnelCommand(_ command: Command) -> Command? {
+        guard let match = command.command.firstMatch(of: Self.legacyTunnelCommandPattern),
+              Int(match.1) == socksPort else { return nil }
+        var migrated = makeTunnelCommand(destination: String(match.2))
+        migrated.id = command.id          // the link `tunnelCommandID` holds must survive
+        migrated.name = command.name      // the user may have renamed it
+        migrated.maxWatchdogRestarts = Self.tunnelWatchdogRestarts
+        return migrated
+    }
+
     /// Where the generated bridge config lives — beside `gost.json`, same 0600 discipline.
     static var bridgeConfigURL: URL {
         PrivateFile.applicationSupportDirectory.appendingPathComponent("proxy-bridge.json")
@@ -56,6 +84,14 @@ struct RemoteProxy: Codable, Equatable, Identifiable {
     /// editable by the user like any other daemon (`-J jumphost`, options — their business).
     /// `-N` (no remote command) + `-D` (dynamic SOCKS on loopback): the VDS needs nothing but sshd.
     ///
+    /// Keepalives are the fix for the silent death: when the network drops or the Mac sleeps,
+    /// the tunnel's TCP dies without a FIN, ssh hangs alive forever and the watchdog (which only
+    /// sees process death) never fires. `ServerAliveInterval=15` × `CountMax=3` makes ssh notice
+    /// the dead peer itself and exit within ~45 s — handing the death to the watchdog, which then
+    /// restarts the tunnel. `ExitOnForwardFailure` stops ssh from idling on when `-D` cannot bind,
+    /// and `ConnectTimeout` bounds each (re)connect attempt instead of the default TCP timeout.
+    /// Options must precede `destination` — that is ssh's argument order.
+    ///
     /// A fresh id on every call — this is a factory for the creation flow, not a stable mapping;
     /// the link that persists is `tunnelCommandID`.
     func makeTunnelCommand(destination: String) -> Command {
@@ -64,21 +100,34 @@ struct RemoteProxy: Codable, Equatable, Identifiable {
             command: Self.tunnelCommandString(destination: destination, socksPort: socksPort),
             isDaemon: true,
             watchdogEnabled: true,
-            port: socksPort
+            port: socksPort,
+            maxWatchdogRestarts: Self.tunnelWatchdogRestarts
         )
     }
 
     /// The generated shape of the tunnel command's `command` string — the single source both
     /// `makeTunnelCommand` and `TunnelCommandUpdate` build from and check against, so the
     /// generator and the "was this hand-edited?" parser can never drift apart.
+    ///
+    /// Keepalives are the fix for the silent death: when the network drops or the Mac sleeps,
+    /// the tunnel's TCP dies without a FIN, ssh hangs alive forever and the watchdog (which only
+    /// sees process death) never fires. `ServerAliveInterval=15` × `CountMax=3` makes ssh notice
+    /// the dead peer itself and exit within ~45 s — handing the death to the watchdog, which then
+    /// restarts the tunnel. `ExitOnForwardFailure` stops ssh from idling on when `-D` cannot bind,
+    /// and `ConnectTimeout` bounds each (re)connect attempt instead of the default TCP timeout.
+    /// Options must precede `destination` — that is ssh's argument order.
     static func tunnelCommandString(destination: String, socksPort: Int) -> String {
-        "ssh -N -D 127.0.0.1:\(socksPort) \(destination)"
+        "ssh -N -D 127.0.0.1:\(socksPort)"
+            + " -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+            + " -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \(destination)"
     }
 
     /// Recover the destination a tunnel command was generated from — how the edit sheet prefills
     /// its destination field. nil when `command` does not start with the expected prefix at
     /// `socksPort`: the command was edited by hand beyond the destination suffix (a jump host, an
     /// identity file, reordered flags…), or predates this field, and can't be parsed reliably.
+    /// A command generated before the keepalive options joined the prefix also stops matching —
+    /// exactly why the loader migrates it (`migrateLegacyTunnelCommand`).
     ///
     /// Definitional boundary, not a bug: everything after the fixed prefix is folded into
     /// "destination", flags included. A flag placed BEFORE or BETWEEN the fixed tokens breaks the
@@ -103,7 +152,8 @@ struct RemoteProxy: Codable, Equatable, Identifiable {
             command: ProxyShare.builtInCommandPrefix + configPath,
             isDaemon: true,
             watchdogEnabled: true,
-            port: localPort
+            port: localPort,
+            maxWatchdogRestarts: Self.tunnelWatchdogRestarts
         )
     }
 }

@@ -40,6 +40,10 @@ struct Command: Codable, Identifiable, Hashable {
     /// May be run, stopped and read from Shortcuts (App Intents). Off by default: a command is
     /// reachable from outside only when the user opts it in and turns automation on in Settings.
     var allowAutomation: Bool
+    /// Watchdog restart limit; nil → the policy default (`restartDelays.count`). Proxy daemons
+    /// raise it: their base schedule gives up in ~10 s, shorter than a network outage a tunnel
+    /// should outlive.
+    var maxWatchdogRestarts: Int?
 
     init(
         id: UUID = UUID(),
@@ -56,7 +60,8 @@ struct Command: Codable, Identifiable, Hashable {
         routeThroughProxy: Bool = false,
         promptForDirectory: Bool = false,
         keepTerminalOpen: Bool = false,
-        allowAutomation: Bool = false
+        allowAutomation: Bool = false,
+        maxWatchdogRestarts: Int? = nil
     ) {
         self.id = id
         self.name = name
@@ -73,11 +78,13 @@ struct Command: Codable, Identifiable, Hashable {
         self.promptForDirectory = promptForDirectory
         self.keepTerminalOpen = keepTerminalOpen
         self.allowAutomation = allowAutomation
+        self.maxWatchdogRestarts = maxWatchdogRestarts
     }
 
     enum CodingKeys: String, CodingKey {
         case id, name, command, workingDirectory, isDaemon, needsSudo, env, appsToQuit, openInTerminal,
-             watchdogEnabled, port, routeThroughProxy, promptForDirectory, keepTerminalOpen, allowAutomation
+             watchdogEnabled, port, routeThroughProxy, promptForDirectory, keepTerminalOpen,
+             allowAutomation, maxWatchdogRestarts
     }
 
     init(from decoder: Decoder) throws {
@@ -97,6 +104,7 @@ struct Command: Codable, Identifiable, Hashable {
         promptForDirectory = try c.decodeIfPresent(Bool.self, forKey: .promptForDirectory) ?? false
         keepTerminalOpen = try c.decodeIfPresent(Bool.self, forKey: .keepTerminalOpen) ?? false
         allowAutomation = try c.decodeIfPresent(Bool.self, forKey: .allowAutomation) ?? false
+        maxWatchdogRestarts = try c.decodeIfPresent(Int.self, forKey: .maxWatchdogRestarts)
     }
 
     /// A copy bound to a directory chosen at launch time. `nil`/empty returns an unchanged copy so

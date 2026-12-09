@@ -66,8 +66,24 @@ final class CommandStore {
             let decoded = try ConfigCodec.decode(data)
             isFileDamaged = false
             error = nil
-            guard decoded != config else { return false }
-            config = decoded
+            // In-memory migration of pre-keepalive tunnel commands: the file is NOT rewritten
+            // here (the next natural save persists it), and re-applying is idempotent — an
+            // already-migrated command no longer matches the legacy template. The log rides on
+            // the state change below, so re-reading the still-old file doesn't re-log it.
+            var migrated = decoded
+            var migratedNames: [String] = []
+            migrated.commands = decoded.commands.map { command -> Command in
+                guard let proxy = decoded.remoteProxies.first(where: { $0.tunnelCommandID == command.id }),
+                      let upgraded = proxy.migrateLegacyTunnelCommand(command) else { return command }
+                migratedNames.append(command.name)
+                return upgraded
+            }
+            guard migrated != config else { return false }
+            for name in migratedNames {
+                DiagnosticLog.shared.log(
+                    "Migrated legacy ssh tunnel command \"\(name)\" (keepalives + watchdog limit)")
+            }
+            config = migrated
             DiagnosticLog.shared.log("Config loaded: \(config.commands.count) commands, \(config.chains.count) chains")
             return true
         } catch {

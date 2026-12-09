@@ -14,6 +14,10 @@ struct SupervisionPolicy: Sendable {
     var portFreePollInterval: Duration = .milliseconds(200)
     /// How long to wait for the port to free after SIGTERM (and once more after SIGKILL).
     var portFreeTimeout: Duration = .seconds(3)
+    /// Pause for attempts beyond `restartDelays.count` — daemons with a raised
+    /// `maxWatchdogRestarts` (proxy tunnels) keep retrying through a long outage at this cadence.
+    /// Declared last so the memberwise init stays append-only for existing call sites.
+    var extendedRestartDelay: Duration = .seconds(30)
 }
 
 /// State machine for running commands and chains. `@MainActor @Observable`:
@@ -729,21 +733,27 @@ final class ProcessManager {
 
     /// Restart after an unexpected daemon death: counted attempts with growing pauses;
     /// the limit exhausted → `gaveUp` + notification. A stable run resets the counter.
+    /// The limit is the command's own `maxWatchdogRestarts` when set, else the base schedule's
+    /// count; past the base schedule the pause settles on `extendedRestartDelay` — a long-outage
+    /// daemon (a proxy tunnel) keeps retrying at a slow cadence instead of dying with the network.
     private func scheduleWatchdogRestart(_ commandID: UUID) {
         guard watchdogArmed.contains(commandID), let command = lastStarted[commandID] else { return }
         let attempt = (watchdogFailures[commandID] ?? 0) + 1
         watchdogFailures[commandID] = attempt
-        guard attempt <= policy.restartDelays.count else {
+        let limit = command.maxWatchdogRestarts ?? policy.restartDelays.count
+        guard attempt <= limit else {
             watchdogPhases[commandID] = .gaveUp
             watchdogArmed.remove(commandID)
             DiagnosticLog.shared.log(
-                "Watchdog: “\(command.name)” keeps dying — giving up after \(policy.restartDelays.count) restarts",
+                "Watchdog: “\(command.name)” keeps dying — giving up after \(limit) restarts",
                 level: .error)
             notifier.post(.watchdogGaveUp(name: command.name))
             return
         }
         watchdogPhases[commandID] = .restarting(attempt: attempt)
-        let delay = policy.restartDelays[attempt - 1]
+        let delay = attempt <= policy.restartDelays.count
+            ? policy.restartDelays[attempt - 1]
+            : policy.extendedRestartDelay
         watchdogRestartTasks[commandID]?.cancel()
         watchdogRestartTasks[commandID] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
