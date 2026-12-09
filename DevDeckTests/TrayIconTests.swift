@@ -8,4 +8,15 @@ final class TrayIconTests: XCTestCase {
         XCTAssertNotEqual(L10n.trayAccessibility(engineName: "colima", running: true),
                           L10n.trayAccessibility(engineName: "colima", running: false))
     }
+
+    func testProxyIndicatorStateMapping() {
+        XCTAssertEqual(TrayIcon.proxyIndicatorState(isLive: nil), .hidden)
+        XCTAssertEqual(TrayIcon.proxyIndicatorState(isLive: true), .live)
+        XCTAssertEqual(TrayIcon.proxyIndicatorState(isLive: false), .dim)
+    }
+
+    func testProxyGlyphIsTemplate() {
+        XCTAssertTrue(TrayIcon.proxyGlyph().isTemplate,
+                      "template → the host view's tint follows the menu bar appearance")
+    }
 }

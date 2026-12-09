@@ -145,13 +145,13 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     private func refreshProxyIndicator() {
-        switch proxyManager.activeProxy {
-        case nil:
+        switch TrayIcon.proxyIndicatorState(isLive: proxyManager.activeProxy?.isLive) {
+        case .hidden:
             proxyView.isHidden = true
-        case .some(let proxy) where proxy.isLive:
+        case .live:
             proxyView.isHidden = false
             proxyView.alphaValue = 1
-        case .some:
+        case .dim:
             proxyView.isHidden = false
             proxyView.alphaValue = 0.4
         }

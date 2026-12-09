@@ -45,6 +45,24 @@ enum TrayIcon {
         return image
     }
 
+    /// The ⇄ overlay's state, derived from the active proxy — a pure mapping so the
+    /// controller's view juggling stays trivial and testable.
+    enum ProxyIndicatorState: Equatable {
+        /// No proxy selected — the overlay is hidden.
+        case hidden
+        /// Selected and live — full strength.
+        case live
+        /// Selected but down — dimmed: "selected but down" is a state worth seeing,
+        /// unlike "no proxy at all".
+        case dim
+    }
+
+    /// nil (no active proxy) → hidden; live → full strength; selected but down → dimmed.
+    static func proxyIndicatorState(isLive: Bool?) -> ProxyIndicatorState {
+        guard let isLive else { return .hidden }
+        return isLive ? .live : .dim
+    }
+
     /// Mini "traffic goes through a middleman" glyph: two opposing horizontal arrows (⇄).
     /// Drawn in code like the main glyph → crisp at 9 pt, where a font-drawn character turns
     /// to mush. Template — but a template is only a MASK: the actual color comes from the
