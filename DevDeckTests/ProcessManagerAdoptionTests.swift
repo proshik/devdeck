@@ -175,6 +175,98 @@ final class ProcessManagerAdoptionTests: XCTestCase {
 
     // MARK: - stop lifecycle (the flag must never outlive its scenario)
 
+    func testStopInAKillAndWaitWindowDoesNotPoisonAFreshRun() async throws {
+        // Interleave: a stop lands in the legacy kill-and-wait window; the user then starts
+        // the command fresh. The fresh start's pre-check supersedes the window — the stop was
+        // addressed to the window and dies with it, so the fresh start must happen.
+        let fake = FakeCommandRunner()
+        let reaper = FakeDaemonReaper()
+        let inspector = FakePortInspector()
+        inspector.park(query: 1, forPort: 1080)              // the kill-and-wait's first poll parks
+        let c = migratedTunnel()
+        reaper.orphanByCommand[c.legacyCommandString!] = 9001
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: reaper,
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+        await sleepUntil { inspector.queriedPorts.count == 1 }   // the kill-and-wait is parked
+        XCTAssertEqual(m.states[c.id], .running)
+        m.stop(c.id)                                         // addressed to the kill-and-wait window
+        XCTAssertEqual(m.states[c.id], .idle)
+
+        m.run(c)                                             // a fresh start supersedes the window
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        inspector.openGate()                                 // release the kill-and-wait's poll
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.startedCommandIDs.count, 1,
+                       "the fresh start happened; the superseded window stayed quiet")
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        ctrl.started(pid: 42)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+    }
+
+    func testStopInAPrecheckWindowDoesNotPoisonTheNextStart() async throws {
+        // Interleave: a stop lands in the pre-check window of start A; a fresh start B follows
+        // immediately. B's window supersedes A's — the stop was addressed to A and dies with
+        // it; B must start (the old shared-flag scheme let B consume A's stop and never start).
+        let fake = FakeCommandRunner()
+        let inspector = FakePortInspector()
+        inspector.park(query: 1, forPort: 8080)
+        let c = portDaemon()
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: FakeDaemonReaper(),
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.run(c)                                             // start A: its lsof is parked
+        await sleepUntil { inspector.queriedPorts.count == 1 }
+        m.stop(c.id)                                         // addressed to A's window
+        XCTAssertEqual(m.states[c.id], .idle)
+
+        m.run(c)                                             // start B: supersedes A
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        inspector.openGate()                                 // release A's parked lsof
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.startedCommandIDs.count, 1, "B started; A's superseded window stayed quiet")
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        ctrl.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+    }
+
+    func testAManualRunDuringTheKillAndWaitWindowWinsTheRow() async throws {
+        // Adversarial interleave: while the legacy kill-and-wait polls the port, the user
+        // starts the command manually. The manual run's pre-check takes over the row; the
+        // automatic restart must yield — not overwrite the pre-check's registration and
+        // discard the manual run in favor of its own (stale-snapshot, banner-less) launch.
+        let fake = FakeCommandRunner()
+        let reaper = FakeDaemonReaper()
+        let notifier = FakeNotifier()
+        let inspector = FakePortInspector()
+        inspector.park(query: 1, forPort: 1080)
+        let c = migratedTunnel()
+        reaper.orphanByCommand[c.legacyCommandString!] = 9001
+        let m = ProcessManager(runner: fake, notifier: notifier, reaper: reaper,
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+        await sleepUntil { inspector.queriedPorts.count == 1 }
+
+        var manual = c
+        manual.command = "ssh -N -D 127.0.0.1:1080 -o ServerAliveInterval=15 root@host.v2"
+        m.run(manual)                                        // the manual run takes the row
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        inspector.openGate()                                 // the kill-and-wait resumes into a taken row
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.startedCommandIDs.count, 1, "only the manual run launched")
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        XCTAssertEqual(ctrl.command.command, manual.command,
+                       "the CURRENT line launches, not the automatic restart's snapshot")
+        ctrl.started(pid: 42)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        // Asserted AFTER .started is delivered: a user run announces itself; the automatic
+        // restart path would have stayed silent.
+        XCTAssertEqual(notifier.posted, [.daemonStarted(name: manual.name)],
+                       "the manual run's banner proves its start path survived the interception")
+    }
+
     func testStopOnAnIdleOrFailedCommandLeavesNoFlagBehind() async throws {
         // The proxy manager calls stop() on every save/deselect — for a command that is already
         // down (never started, or failed/gave up earlier) that must be a no-op: a flag recorded
@@ -203,9 +295,9 @@ final class ProcessManagerAdoptionTests: XCTestCase {
 
     func testStopDuringPortPrecheckWindowCancelsTheStart() async throws {
         // The proactive pre-check's lsof window: the row shows a stop button, there is still no
-        // handle, and startRun clears stopRequested unconditionally — so the pre-check task
-        // itself must honor the stop before launching. The gate parks the pre-check's lsof query
-        // (query #2 — the kill-and-wait's port-free poll is #1) while the stop lands.
+        // handle, and startRun clears the run-stop intent unconditionally — so the pre-check
+        // task itself must honor the stop before launching. The gate parks the pre-check's lsof
+        // query (query #2 — the kill-and-wait's port-free poll is #1) while the stop lands.
         let fake = FakeCommandRunner()
         let reaper = FakeDaemonReaper()
         let inspector = FakePortInspector()
@@ -219,7 +311,8 @@ final class ProcessManagerAdoptionTests: XCTestCase {
         await sleepUntil { inspector.queriedPorts.count == 2 }   // the pre-check's lsof is parked
         XCTAssertEqual(m.states[c.id], .running)
         m.stop(c.id)
-        XCTAssertEqual(m.states[c.id], .running, "the pre-check task owns the spinner now")
+        XCTAssertEqual(m.states[c.id], .idle,
+                       "the spinner drops at once — the stop is addressed to this window")
 
         inspector.openGate()
         await sleepUntil { m.states[c.id] == .idle }

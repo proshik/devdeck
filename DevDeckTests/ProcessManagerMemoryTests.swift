@@ -68,7 +68,7 @@ final class ProcessManagerMemoryTests: XCTestCase {
 
     func testStopDuringTheQuitWindowOfARerunDoesNotStartOver() async throws {
         // A stop landing in the app-quit window of a RE-RUN lands on the old run — the only
-        // stoppable thing — and the old run's terminal event consumes `stopRequested` for the
+        // stoppable thing — and the old run's terminal event consumes the run-stop intent for
         // user-stop classification. The pending start must still be cancelled when the quit
         // returns: the user stopped the command, not merely its previous incarnation.
         let runner = FakeCommandRunner()
@@ -95,6 +95,32 @@ final class ProcessManagerMemoryTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))              // give the resumed launch task its chance
         XCTAssertEqual(runner.startedCommandIDs.count, 1,
                        "the stop during the quit window cancelled the pending start")
+        XCTAssertEqual(m.states[c.id], .idle)
+        XCTAssertTrue(apps.relaunchCalls.isEmpty)
+    }
+
+    func testStopDuringTheQuitWindowOfAFreshStartCancelsIt() async throws {
+        // The quit window of a FRESH start (no live run to address a stop to): the window is
+        // registered like any deferred start, so stop() sees a target and the pending start is
+        // cancelled — previously the window was invisible to stop() and the command started
+        // anyway once the apps closed.
+        let runner = FakeCommandRunner()
+        let apps = FakeAppController()
+        apps.willQuit = ["com.chrome"]
+        let c = Command(id: UUID(), name: "build", command: "x", appsToQuit: [app("com.chrome", "Chrome")])
+        let m = ProcessManager(runner: runner, appController: apps)
+
+        apps.gateNextQuit()
+        m.run(c)
+        await yieldUntil { apps.quitCalls.count == 1 }
+        XCTAssertEqual(m.states[c.id], .running, "the quit window shows a spinner — a stop has a target")
+        m.stop(c.id)
+        XCTAssertEqual(m.states[c.id], .idle)
+        apps.releaseQuit()
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(runner.startedCommandIDs.isEmpty,
+                      "the stop during the quit window cancelled the start")
         XCTAssertEqual(m.states[c.id], .idle)
         XCTAssertTrue(apps.relaunchCalls.isEmpty)
     }

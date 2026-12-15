@@ -122,8 +122,19 @@ final class ProcessManager {
     @ObservationIgnored private var chainCurrentCommand: [UUID: UUID] = [:]
     /// Continuations for a chain awaiting a step, keyed by the run's RunningProcess.token.
     @ObservationIgnored private var stepWaiters: [UUID: CheckedContinuation<StepOutcome, Never>] = [:]
-    /// Commands stopped BY THE USER — their terminal event is shown neutrally (idle), not red.
-    @ObservationIgnored private var stopRequested: Set<UUID> = []
+    /// Commands stopped BY THE USER while a run was live — their terminal event is shown
+    /// neutrally (idle), not red. Only a terminal event of THAT run consumes it.
+    @ObservationIgnored private var runStopRequested: Set<UUID> = []
+    /// Deferred-start windows by command id → the window's generation token. One window at a
+    /// time per command: the port pre-check's lsof, the legacy kill-and-wait, an appsToQuit
+    /// quit. A new registration supersedes the old window (it may no longer start OR consume
+    /// a stop); `startRun` clears the entry — a run is actually launching.
+    @ObservationIgnored private var pendingStarts: [UUID: UUID] = [:]
+    /// Stop intent addressed at a DEFERRED start: command id → the generation of the window
+    /// the stop landed in. Invariant: a value here always equals `pendingStarts[id]` — stop()
+    /// copies the current generation, and a new registration drops a stale one. A window may
+    /// consume only its own generation, so a stop can never cancel a start it wasn't made for.
+    @ObservationIgnored private var pendingStop: [UUID: UUID] = [:]
     @ObservationIgnored private let appController: any AppController
     @ObservationIgnored private let appQuitTimeout: TimeInterval
     @ObservationIgnored private let notifier: any Notifier
@@ -147,8 +158,6 @@ final class ProcessManager {
     /// port check need the full model, not just the id.
     @ObservationIgnored private var lastStarted: [UUID: Command] = [:]
     @ObservationIgnored private var adoptedPollTask: Task<Void, Never>?
-    /// Token of the current proactive port pre-check — a rapid re-run preempts the older check.
-    @ObservationIgnored private var portPrecheckTokens: [UUID: UUID] = [:]
     /// Bumped at the top of every `startRun`, rejected launches included. A caller that issued
     /// `run(_:)` compares it with the value it saw before, to tell its own run's state from a
     /// previous run's leftover — a launch after `appsToQuit` or the port pre-check is deferred.
@@ -263,6 +272,16 @@ final class ProcessManager {
 
     // MARK: commands
 
+    /// Register a deferred-start window (port pre-check, legacy kill-and-wait, appsToQuit
+    /// quit). A new registration supersedes the old one: the old window may no longer start
+    /// OR consume a stop, and a stop recorded against it is dropped — the user stopped THAT
+    /// window, not whatever takes the row next (a fresh run must survive its own stop having
+    /// landed on a superseded window).
+    private func registerPendingStart(_ id: UUID, _ token: UUID) {
+        pendingStop.removeValue(forKey: id)
+        pendingStarts[id] = token
+    }
+
     /// Run a command from the UI. A daemon with a known `port` goes through a proactive
     /// occupied-port check first; everything else launches directly.
     /// Chain steps bypass this (they call `startRun`) — the reactive check covers them.
@@ -290,17 +309,18 @@ final class ProcessManager {
         }
         states[command.id] = .running   // immediate spinner while lsof runs
         let precheckToken = UUID()
-        portPrecheckTokens[command.id] = precheckToken
+        registerPendingStart(command.id, precheckToken)
         Task { @MainActor [weak self] in
             guard let self else { return }
             let occupant = await self.checkPort(port)
-            guard self.portPrecheckTokens[command.id] == precheckToken else { return }
-            self.portPrecheckTokens[command.id] = nil
-            // A stop (or a proxy deselect) landed while lsof ran: startRun clears stopRequested
-            // unconditionally, so this is the last chance to honor it — no launch, no conflict
-            // panel, row at rest.
-            if self.stopRequested.contains(command.id) {
-                self.stopRequested.remove(command.id)
+            // Superseded (a fresh run re-registered the window, or a run actually launched):
+            // the row — and any stop recorded against it — belongs to someone else now.
+            guard self.pendingStarts[command.id] == precheckToken else { return }
+            self.pendingStarts[command.id] = nil
+            // A stop (or a proxy deselect) landed while lsof ran: startRun clears the run-stop
+            // intent unconditionally, so this is the last chance to honor it — no launch, no
+            // conflict panel, row at rest. Only THIS window's stop can be here (see pendingStop).
+            if self.pendingStop.removeValue(forKey: command.id) != nil {
                 self.states[command.id] = .idle
                 return
             }
@@ -330,24 +350,34 @@ final class ProcessManager {
         let memoryToken = UUID()
         memoryTokens[command.id] = memoryToken
         let hadLiveRun = active[command.id] != nil   // a re-run over a live run
+        // The quit is a deferred-start window like the port pre-check: register it, so a stop
+        // landing mid-quit is addressed HERE (with a fresh start there is no live run to
+        // address it to — without the registration the stop would be a no-op and the command
+        // would start anyway once the apps closed).
+        let quitToken = UUID()
+        registerPendingStart(command.id, quitToken)
+        if !hadLiveRun { states[command.id] = .running }   // spinner over the quit window
         Task { @MainActor [weak self] in
             guard let self else { return }
             let closed = await self.quitApps(command.appsToQuit, for: command.id)
-            // A stop during the quit window of a RE-RUN lands on the old run — the only
-            // stoppable thing — and the old run's .terminated consumes stopRequested for the
-            // user-stop classification. The user won either way: the flag is still here
-            // (termination in flight — leave it, the classification needs it) or the row is
-            // already at rest. Do not start over either.
-            if hadLiveRun, self.stopRequested.contains(command.id)
-                || (self.active[command.id] == nil && self.states[command.id] == .idle) {
+            // Superseded (a fresh run re-registered the window, or a run actually launched):
+            // yield — the row belongs to someone else now.
+            guard self.pendingStarts[command.id] == quitToken else { return }
+            self.pendingStarts[command.id] = nil
+            // A stop during the quit window of a FRESH start was addressed to THIS window —
+            // honor it, row at rest (the closed apps stay closed, as on the preemption path
+            // in startRun).
+            if self.pendingStop.removeValue(forKey: command.id) != nil {
+                self.states[command.id] = .idle
                 return
             }
-            // A stop during the quit window of a fresh start (spinner up, nothing running):
-            // the flag is addressed to this pending start — honor it, row at rest (the closed
-            // apps stay closed, as on the preemption path below).
-            guard !self.stopRequested.contains(command.id) else {
-                self.stopRequested.remove(command.id)
-                self.states[command.id] = .idle
+            // A stop during the quit window of a RE-RUN lands on the old run — the only
+            // stoppable thing — and the old run's .terminated consumes the run-stop intent
+            // for the user-stop classification. The user won either way: the intent is still
+            // here (termination in flight — leave it, the classification needs it) or the row
+            // is already at rest. Do not start over either.
+            if hadLiveRun, self.runStopRequested.contains(command.id)
+                || (self.active[command.id] == nil && self.states[command.id] == .idle) {
                 return
             }
             _ = await self.awaitRun(command, notifiesStart: notifiesStart)
@@ -423,7 +453,12 @@ final class ProcessManager {
             reaper.killTree(pid: adoptedPID)
         }
 
-        stopRequested.remove(command.id)
+        // A run is actually launching: any deferred-start window for this command is obsolete
+        // (its task will see the generation gone and yield), and so is a stop intent recorded
+        // against one — a stop can only cancel the start it was made for.
+        pendingStarts.removeValue(forKey: command.id)
+        pendingStop.removeValue(forKey: command.id)
+        runStopRequested.remove(command.id)
         logs[command.id] = RingBuffer(capacity: maxLogLines)
         states[command.id] = .running
 
@@ -448,8 +483,11 @@ final class ProcessManager {
         return token
     }
 
-    /// Stop a run. The terminal event arrives as a stream EVENT (single source of truth);
-    /// we mark it as a user stop so it isn't shown red ("error").
+    /// Stop a command. The intent is SPLIT by target: a live run (`active[id] != nil`) gets a
+    /// run-stop — its own terminal event consumes it (the neutral "stopped by user" path); a
+    /// deferred start (port pre-check, legacy kill-and-wait, appsToQuit quit) gets a pending
+    /// stop keyed to THAT window's generation — only the window that owns the row when the
+    /// stop lands may consume it, so a stop can never cancel a start it wasn't made for.
     /// An adopted daemon (no managed Process) is killed by PID subtree.
     func stop(_ commandID: UUID) {
         // A user stop never restarts: deactivate watching (the persisted flag is untouched —
@@ -462,27 +500,23 @@ final class ProcessManager {
             states[commandID] = .idle
             return
         }
-        // Record the intent only when there is something to stop (a live run) or a pending start
-        // to cancel (the port pre-check's lsof, the legacy kill-and-wait, an appsToQuit start
-        // with its spinner up). A stop on an idle/failed row — the proxy manager fires these on
-        // every save/deselect over a pair that is already down — must be a no-op: a flag
-        // recorded here would never meet a terminal event and would cancel the NEXT fresh start
-        // instead. Clear a stale flag while we are at it.
-        if active[commandID] != nil || portPrecheckTokens[commandID] != nil
-            || states[commandID] == .running {
-            stopRequested.insert(commandID)
-        } else {
-            stopRequested.remove(commandID)
+        if active[commandID] != nil {
+            runStopRequested.insert(commandID)
+            active[commandID]?.stop()
+            return
         }
-        active[commandID]?.stop()
-        // A .running marker with no handle and no adopted PID is a pending automatic start (the
-        // legacy-adoption restart's kill-and-wait, or an appsToQuit start mid-quit). There is
-        // nothing to stop yet — drop the stale spinner at once; the pending start honors
-        // `stopRequested` when its task resumes.
-        if active[commandID] == nil, portPrecheckTokens[commandID] == nil,
-           states[commandID] == .running {
+        // No live run: is a deferred start in flight? Address the stop to its generation and
+        // drop the spinner at once — the window honors the stop when its task resumes.
+        if let generation = pendingStarts[commandID] {
+            pendingStop[commandID] = generation
             states[commandID] = .idle
+            return
         }
+        // An idle/failed row — the proxy manager fires these on every save/deselect over a
+        // pair that is already down. A no-op (there is nothing to stop and nothing pending),
+        // plus clear anything stale.
+        runStopRequested.remove(commandID)
+        pendingStop.removeValue(forKey: commandID)
     }
 
     /// Clear the log buffer (the "Clear" button in LogView).
@@ -533,7 +567,7 @@ final class ProcessManager {
         chainTasks[chain.id]?.cancel()
         if active[chain.id] != nil { active[chain.id]?.stop(); consumers[chain.id]?.cancel() }
 
-        stopRequested.remove(chain.id)
+        runStopRequested.remove(chain.id)
         logs[chain.id] = RingBuffer(capacity: maxLogLines)
         chainStates[chain.id] = .running(currentIndex: 0)
 
@@ -565,7 +599,7 @@ final class ProcessManager {
             active[chainID] = nil
             consumers[chainID] = nil
             flushRunPeaks(chainID, name: name)
-            if stopRequested.remove(chainID) != nil {
+            if runStopRequested.remove(chainID) != nil {
                 chainStates[chainID] = .stopped
                 DiagnosticLog.shared.log("Chain stopped by user: “\(name)”")
             } else if code == 0 {
@@ -590,7 +624,7 @@ final class ProcessManager {
         case .cancelled:
             active[chainID] = nil
             consumers[chainID] = nil
-            stopRequested.remove(chainID)
+            runStopRequested.remove(chainID)
             flushRunPeaks(chainID, name: name)
             chainStates[chainID] = .stopped
         }
@@ -602,12 +636,12 @@ final class ProcessManager {
     func stopChain(_ chainID: UUID) {
         chainTasks[chainID]?.cancel()
         if active[chainID] != nil {   // chain-in-terminal: a single run under chainID
-            stopRequested.insert(chainID)
+            runStopRequested.insert(chainID)
             active[chainID]?.stop()
             return
         }
         if let current = chainCurrentCommand[chainID] {
-            stopRequested.insert(current)
+            runStopRequested.insert(current)
             active[current]?.stop()
         }
     }
@@ -968,6 +1002,8 @@ final class ProcessManager {
         DiagnosticLog.shared.log(
             "Adopted pre-update daemon “\(command.name)” — restarting once to apply the migrated command")
         states[command.id] = .running   // spinner over the kill-and-wait window; the start re-sets it
+        let killAndWaitToken = UUID()
+        registerPendingStart(command.id, killAndWaitToken)
         reaper.killTree(pid: orphanPID)
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -981,14 +1017,15 @@ final class ProcessManager {
                     freed = await self.awaitPortFree(port)
                 }
             }
-            // The world may have moved during the wait (a manual start, a second adoption pass) —
-            // proceed only if the command is still in the restart window marked above.
+            // The world may have moved during the wait (a manual start re-registered the
+            // window, a run actually launched) — the row belongs to someone else now; in
+            // particular a manual run's own pre-check must not be discarded in favor of this
+            // automatic snapshot.
+            guard self.pendingStarts[command.id] == killAndWaitToken else { return }
+            self.pendingStarts[command.id] = nil
             // An explicit stop during the window (the popover's stop button, a proxy deselect)
-            // could only record its intent — there was no handle to stop. Consume it FIRST:
-            // stop() already dropped the stale spinner, so the states guard below would
-            // otherwise return and leak the flag into the next fresh start. If a manual run
-            // took over the row, the flag is that run's — leave it.
-            if self.active[command.id] == nil, self.stopRequested.remove(command.id) != nil {
+            // was addressed to THIS window — honor it and leave the row at rest.
+            if self.pendingStop.removeValue(forKey: command.id) != nil {
                 self.states[command.id] = .idle
                 return
             }
@@ -1401,7 +1438,7 @@ final class ProcessManager {
             let wasDaemonRunning = states[commandID] == .daemonRunning
             finishRun(commandID)
             flushRunPeaks(commandID, name: name)
-            if stopRequested.remove(commandID) != nil {
+            if runStopRequested.remove(commandID) != nil {
                 states[commandID] = .idle   // user stopped it — neutral, not red; silently
                 DiagnosticLog.shared.log("Stopped by user: \(tag)")
                 resumeStep(token: token, .cancelled)
@@ -1439,7 +1476,7 @@ final class ProcessManager {
                 resumeStep(token: token, code == 0 ? .succeeded : .failed(code: code))
             }
         case .cancelled:
-            stopRequested.remove(commandID)
+            runStopRequested.remove(commandID)
             deactivateWatchdog(commandID)
             states[commandID] = .idle   // user cancellation (sudo dialog) — also neutral
             DiagnosticLog.shared.log("Cancelled by user: \(tag)")
