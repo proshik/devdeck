@@ -277,21 +277,23 @@ final class ProcessManager {
     /// one: the old window may no longer start OR consume a stop, and a stop recorded
     /// against it is dropped — the user stopped THAT window, not whatever takes the row
     /// next (a fresh run must survive its own stop having landed on a superseded window).
-    /// A sleeping watchdog restart is cancelled with the registration: the window belongs
-    /// to a user-initiated start, and the automatic restart must not fire into it and
-    /// launch a stale command snapshot over it (the restart path itself never registers a
-    /// window — it calls `startRun` directly — so this cancel always serves a user start).
+    /// A sleeping (or port-checking) watchdog restart is cancelled with the registration:
+    /// the window belongs to a user-initiated start, and the automatic restart must not fire
+    /// into it and launch a stale command snapshot over it (the restart path itself never
+    /// registers a window — it calls `startRun` directly — so this cancel always serves a
+    /// user start).
     private func registerPendingStart(_ id: UUID, _ token: UUID) {
         pendingStop.removeValue(forKey: id)
         pendingStarts[id] = token
-        if watchdogRestartTasks[id] != nil {
-            watchdogRestartTasks[id]?.cancel()
-            watchdogRestartTasks[id] = nil
-            // The scheduled restart is gone; the row is the user's now. A successful start
-            // re-arms (and re-sets this phase); an abandoned one leaves an armed-but-inert
-            // watchdog that the next real start resets.
-            if case .restarting = watchdogPhases[id] { watchdogPhases[id] = .armed }
-        }
+        watchdogRestartTasks[id]?.cancel()
+        watchdogRestartTasks[id] = nil
+        // The scheduled restart is gone — the row is the user's now. Normalize a showing
+        // backoff phase even when no task entry remained to cancel: an abandoned window
+        // must not leave an armed watchdog claiming a restart that will never happen. A
+        // successful start re-arms; the window's other exits restore honesty in their own
+        // way — a stop or a panel dismissal disarms, a rejected launch or a failed
+        // kill-and-start reschedules.
+        if case .restarting = watchdogPhases[id] { watchdogPhases[id] = .armed }
     }
 
     /// Run a command from the UI. A daemon with a known `port` goes through a proactive
@@ -412,6 +414,7 @@ final class ProcessManager {
             appendLog(command.id, L10n.sudoDaemonUnsupported, .stderr)
             states[command.id] = .failed(code: -1)
             DiagnosticLog.shared.log("Rejected: sudo daemon “\(command.name)”", level: .error)
+            rescheduleAfterRejectedLaunch(command)
             return nil
         }
 
@@ -428,6 +431,7 @@ final class ProcessManager {
                 states[command.id] = .failed(code: Self.proxyUnavailableCode)
                 DiagnosticLog.shared.log("Proxy unavailable — “\(command.name)” not started", level: .error)
                 notifier.post(.proxyUnavailable(name: command.name))
+                rescheduleAfterRejectedLaunch(command)
                 return nil
             case .routed(let env):
                 effective.env.merge(env) { _, new in new }
@@ -493,6 +497,16 @@ final class ProcessManager {
             }
         }
         return token
+    }
+
+    /// A rejected launch (sudo daemon, unavailable proxy) fails the row WITHOUT the arming
+    /// block running — an armed watchdog would be left claiming supervision over a daemon
+    /// nothing will ever restart. Reschedule instead, with the failure counter preserved:
+    /// every rejected launch burns one attempt, so a command that can never start gives up
+    /// instead of retrying forever.
+    private func rescheduleAfterRejectedLaunch(_ command: Command) {
+        guard command.isDaemon, watchdogArmed.contains(command.id) else { return }
+        scheduleWatchdogRestart(command.id)
     }
 
     /// Stop a command. The intent is SPLIT by target: a live run (`active[id] != nil`) gets a
@@ -809,15 +823,30 @@ final class ProcessManager {
                 self.portConflicts[commandID]?.resolving = false
                 self.appendLog(commandID, L10n.portStillOccupied(port, occupant.processName, occupant.pid), .stderr)
                 DiagnosticLog.shared.log("Port \(port) could not be freed (PID \(occupant.pid))", level: .error)
+                // The wait failed: the panel is back, the daemon is still dead. An armed
+                // watchdog must not sit inert behind the panel — reschedule with the counter
+                // preserved. The retry re-checks the port: a still-busy one re-pauses the
+                // watchdog on the panel, a freed one relaunches.
+                if self.watchdogArmed.contains(commandID) {
+                    self.scheduleWatchdogRestart(commandID)
+                }
             }
         }
     }
 
-    /// "Cancel" from the conflict panel: don't start; a paused watchdog stays off
-    /// until the next manual start (the persisted flag is untouched).
+    /// "Cancel" from the conflict panel: don't start. A watchdog paused on this panel goes
+    /// off — the user declined the recovery. The same honesty applies when the panel belongs
+    /// to a start that superseded a scheduled restart (registerPendingStart normalized its
+    /// backoff phase to .armed): the daemon is dead with no restart scheduled, so leaving
+    /// the watchdog armed would be an inert lie. The persisted flag is untouched — the next
+    /// manual start re-arms.
     func dismissPortConflict(_ commandID: UUID) {
         portConflicts[commandID] = nil
         if watchdogPhases[commandID] == .pausedOnConflict {
+            deactivateWatchdog(commandID)
+        } else if watchdogArmed.contains(commandID),
+                  watchdogRestartTasks[commandID] == nil,
+                  active[commandID] == nil, adoptedPIDs[commandID] == nil {
             deactivateWatchdog(commandID)
         }
     }
@@ -913,7 +942,10 @@ final class ProcessManager {
         watchdogRestartTasks[commandID] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
             guard let self, !Task.isCancelled else { return }
-            self.watchdogRestartTasks[commandID] = nil
+            // The task entry stays until the restart actually fires: a deferred-start window
+            // landing while the port check below runs must still be able to cancel THIS task
+            // — clearing the entry earlier would orphan the .restarting phase (no task, no
+            // pause, an armed watchdog nothing obeys).
             // The user may have stopped or restarted the daemon manually during the pause —
             // or opened a deferred-start window (a port pre-check, an appsToQuit quit, a
             // "Kill & start"): that start owns the row, and launching the stale snapshot
@@ -925,8 +957,10 @@ final class ProcessManager {
                 // "Kill & start" already in flight — it will launch when the port frees.
                 if self.portConflicts[commandID]?.resolving == true { return }
                 let occupant = await self.checkPort(port)
-                // Re-check: the world may have changed while lsof ran.
-                guard self.watchdogArmed.contains(commandID),
+                // Re-check: the world may have changed while lsof ran — including this task
+                // being cancelled by a window that registered mid-check.
+                guard !Task.isCancelled,
+                      self.watchdogArmed.contains(commandID),
                       self.active[commandID] == nil, self.adoptedPIDs[commandID] == nil,
                       self.pendingStarts[commandID] == nil,
                       self.portConflicts[commandID]?.resolving != true else { return }
@@ -941,6 +975,7 @@ final class ProcessManager {
                 }
             }
             DiagnosticLog.shared.log("Watchdog: restarting “\(command.name)” (attempt \(attempt))")
+            self.watchdogRestartTasks[commandID] = nil
             self.startRun(command, isWatchdogRestart: true)
         }
     }

@@ -107,6 +107,121 @@ final class ProcessManagerWatchdogTests: XCTestCase {
         await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
     }
 
+    func testDismissAfterManualStartInBackoffDisarmsTheWatchdog() async {
+        // A death schedules a restart; the user's manual start supersedes it (the window
+        // normalizes the backoff phase to .armed) but hits an occupied port — the panel.
+        // Declining the start must disarm the watchdog honestly: an armed phase with no
+        // restart task and no pause would be an inert lie about supervision.
+        let fake = FakeCommandRunner()
+        let inspector = FakePortInspector()
+        let c = daemon(port: 8080)
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: FakeDaemonReaper(),
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.run(c)                                   // query 1 = the first run's pre-check (free)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        fake.controller(for: c.id)!.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+
+        inspector.park(query: 2, forPort: 8080)    // the manual run's pre-check parks
+        inspector.occupants[8080] = PortOccupant(pid: 555, processName: "python3")
+        fake.controller(for: c.id)!.terminate(1)   // death → restart scheduled, 40 ms away
+        await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
+
+        m.run(c)                                   // the window registers synchronously
+        XCTAssertEqual(m.watchdogPhases[c.id], .armed,
+                       "the window normalized the backoff phase")
+        XCTAssertEqual(fake.startedCommandIDs.count, 1, "the parked pre-check has not launched")
+
+        inspector.openGate()                       // the pre-check sees the occupant → panel
+        await sleepUntil { m.portConflicts[c.id] != nil }
+
+        m.dismissPortConflict(c.id)
+        XCTAssertNil(m.watchdogPhases[c.id], "declining the start disarms the watchdog")
+        try? await Task.sleep(for: .milliseconds(150))   // several restart delays
+        XCTAssertEqual(fake.startedCommandIDs.count, 1, "no restart fires after the dismissal")
+        XCTAssertNil(m.watchdogPhases[c.id])
+    }
+
+    func testRejectedLaunchReschedulesTheWatchdog() async throws {
+        // A manual start in backoff whose launch is REJECTED (a sudo daemon) fails the row
+        // without the arming block running. The armed watchdog must resume supervising —
+        // the rescheduled restart brings back the command it was watching (the counter is
+        // preserved: the reschedule is attempt 2, not a reset attempt 1).
+        let fake = FakeCommandRunner()
+        let c = daemon(port: 8080)
+        let m = makeManager(runner: fake)
+
+        m.run(c)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        fake.controller(for: c.id)!.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        fake.controller(for: c.id)!.terminate(1)   // death → restart scheduled
+        await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
+
+        var edited = c
+        edited.needsSudo = true                    // the launch will be rejected
+        m.run(edited)
+        await yieldUntil { m.states[c.id] == .failed(code: -1) }
+        XCTAssertEqual(m.watchdogPhases[c.id], .restarting(attempt: 2),
+                       "the rejected launch rescheduled the watchdog, counter preserved")
+
+        await sleepUntil { fake.startedCommandIDs.count == 2 }
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        XCTAssertEqual(ctrl.command.command, c.command,
+                       "the previously supervised command came back, not the rejected edit")
+        ctrl.started(pid: 2)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        XCTAssertEqual(m.watchdogPhases[c.id], .armed)
+    }
+
+    func testStartWindowRegisteredDuringTheRestartPortCheckSupersedesIt() async throws {
+        // The race: the restart task is past its sleep and INSIDE its port check when the
+        // user's start registers its window. The registration must cancel the in-flight task
+        // (its entry is still set — it is only removed when the restart actually fires) and
+        // normalize the backoff phase, so no .restarting is left without a live task; the
+        // window then launches normally and the superseded restart never fires into it.
+        let fake = FakeCommandRunner()
+        let inspector = FakePortInspector()
+        inspector.park(query: 2, forPort: 8080)    // query 2 = the restart task's port check
+        let c = daemon(port: 8080)
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: FakeDaemonReaper(),
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.run(c)                                   // query 1 = the first run's pre-check (free)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        fake.controller(for: c.id)!.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+
+        fake.controller(for: c.id)!.terminate(1)   // death → restart scheduled, 40 ms away
+        await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
+        await sleepUntil { inspector.queriedPorts.count == 2 }   // parked inside its check
+
+        var edited = c
+        edited.command = "kubectl port-forward svc/y 9090:90"
+        m.run(edited)                              // the window registers while the gate is closed
+        XCTAssertEqual(m.watchdogPhases[c.id], .armed,
+                       "the window normalized the backoff phase mid-check")
+
+        inspector.openGate()                       // release the restart's check and the window's launch
+        await sleepUntil { fake.startedCommandIDs.count == 2 }
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        XCTAssertEqual(ctrl.command.command, edited.command,
+                       "the USER's start launched, not the stale snapshot")
+        ctrl.started(pid: 2)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        XCTAssertEqual(m.watchdogPhases[c.id], .armed)
+
+        try? await Task.sleep(for: .milliseconds(120))   // well past any restart delay
+        XCTAssertEqual(fake.startedCommandIDs.count, 2, "the superseded restart never fired")
+        XCTAssertEqual(m.watchdogPhases[c.id], .armed, "no .restarting left without a live task")
+
+        m.stop(c.id)                               // the window's stop is not eaten either
+        await yieldUntil { m.states[c.id] == .idle }
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(fake.startedCommandIDs.count, 2, "the stop holds — no restart after it")
+    }
+
     func testUserStopDoesNotRestart() async {
         let fake = FakeCommandRunner()   // stop() auto-terminates with 143
         let c = daemon()

@@ -185,4 +185,40 @@ final class ProcessManagerPortConflictTests: XCTestCase {
         XCTAssertNil(m.watchdogPhases[c.id], "paused watchdog is cleared until the next manual start")
         XCTAssertTrue(fake.startedCommandIDs.isEmpty)
     }
+
+    func testFailedKillAndStartWaitReschedulesTheWatchdog() async {
+        // "Kill & start" whose wait cannot free the port: the panel comes back, and an armed
+        // watchdog must resume supervising — a scheduled restart, not an inert armed phase
+        // behind the panel. The budget here is ONE attempt and the original death spent it:
+        // the reschedule keeps the counter, so it gives up at once — proving both that the
+        // reschedule fired and that the counter was not reset (a reset would schedule
+        // attempt 1 and keep retrying behind the panel).
+        let fake = FakeCommandRunner()
+        let inspector = FakePortInspector()
+        let reaper = FakeDaemonReaper()
+        let notifier = FakeNotifier()
+        var c = daemon(watchdog: true)
+        c.maxWatchdogRestarts = 1
+        let m = ProcessManager(runner: fake, notifier: notifier, reaper: reaper,
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.run(c)                                   // query 1 = the first run's pre-check (free)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        fake.controller(for: c.id)!.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+
+        inspector.occupants[8080] = PortOccupant(pid: 555, processName: "python3")
+        fake.controller(for: c.id)!.terminate(1)   // death → attempt 1 scheduled (budget spent)
+        await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
+
+        m.run(c)                                   // manual start → pre-check sees the occupant → panel
+        await sleepUntil { m.portConflicts[c.id] != nil }
+        m.killOccupantAndStart(c.id)               // the occupant ignores everything
+
+        await sleepUntil { m.watchdogPhases[c.id] == .gaveUp }
+        XCTAssertEqual(reaper.forceKilled, [555], "the wait escalated to SIGKILL before failing")
+        XCTAssertNotNil(m.portConflicts[c.id], "the panel survives the failed wait")
+        XCTAssertEqual(fake.startedCommandIDs.count, 1, "nothing launched against the occupied port")
+        XCTAssertEqual(notifier.posted.filter { $0 == .watchdogGaveUp(name: "pf") }.count, 1)
+    }
 }
