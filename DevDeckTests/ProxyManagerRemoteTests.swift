@@ -129,6 +129,119 @@ final class ProxyManagerRemoteTests: XCTestCase {
         XCTAssertEqual(rig.store.config.remoteProxies.count, 2, "only the selection was cleared")
     }
 
+    // MARK: - stopRemote call sites: a bystander's tunnel is never touched
+
+    /// Two proxies: A selected and up (tunnel + bridge), B's tunnel started by hand — the
+    /// setup for asserting that an operation on the ACTIVE proxy resolves its stopRemote
+    /// from its own remote and never touches a bystander's daemons.
+    private func addPairWithManuallyStartedBystander() async throws -> (rig: Rig, aTunnel: UUID, bTunnel: UUID) {
+        let rig = makeRig()
+        rig.manager.addRemoteProxy(name: "a", destination: "user@a", localPort: 18888, socksPort: 1080)
+        rig.manager.addRemoteProxy(name: "b", destination: "user@b", localPort: 18889, socksPort: 1081)
+        rig.manager.setActiveRemoteProxy(rig.store.config.remoteProxies[0])
+        await rig.bringBothUp()
+        let aTunnel = try XCTUnwrap(rig.store.config.remoteProxies[0].tunnelCommandID)
+        let bTunnel = try XCTUnwrap(rig.store.config.remoteProxies[1].tunnelCommandID)
+
+        // B's tunnel is a regular visible daemon — start it by hand, as the user would.
+        let bCommand = try XCTUnwrap(rig.store.commandsByID[bTunnel])
+        rig.processManager.run(bCommand)
+        await sleepUntil { rig.runner.startedCommandIDs.contains(bTunnel) }
+        rig.runner.controller(for: bTunnel)?.started(pid: 77)
+        await yieldUntil { rig.processManager.states[bTunnel] == .daemonRunning }
+        return (rig, aTunnel, bTunnel)
+    }
+
+    private func assertBystanderUntouched(_ rig: Rig, _ bTunnel: UUID, startedBefore: Int,
+                                          file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(rig.processManager.states[bTunnel], .daemonRunning,
+                       "the bystander's manually started tunnel must survive", file: file, line: line)
+        XCTAssertEqual(rig.runner.startedCommandIDs.filter { $0 == bTunnel }.count, startedBefore,
+                       "the bystander's tunnel was never started again", file: file, line: line)
+        XCTAssertNil(rig.processManager.portConflicts[bTunnel],
+                     "the bystander's panel is its own business", file: file, line: line)
+    }
+
+    /// Switching A → B stops A's pair (resolved from the PREVIOUS remote) and brings B's up;
+    /// B's already-live tunnel is preempted by that restart cycle (forceRestart) — but with
+    /// B's OWN command, never with A's line, and A's tunnel stays down.
+    func testSwitchStopsOnlyThePreviousProxiesDaemons() async throws {
+        let (rig, aTunnel, bTunnel) = try await addPairWithManuallyStartedBystander()
+        let bLine = rig.store.commandsByID[bTunnel]?.command
+
+        rig.manager.setActiveRemoteProxy(rig.store.config.remoteProxies[1])
+
+        await yieldUntil { rig.processManager.states[aTunnel] == .idle }
+        await sleepUntil { rig.runner.startedCommandIDs.filter { $0 == bTunnel }.count == 2 }
+        rig.runner.controller(for: bTunnel)?.started(pid: 78)
+        await sleepUntil {
+            rig.runner.startedCommandIDs.filter { $0 == RemoteProxy.bridgeDaemonID }.count == 2
+        }
+        rig.runner.controller(for: RemoteProxy.bridgeDaemonID)?.started(pid: nil)
+        await yieldUntil {
+            rig.processManager.states[bTunnel] == .daemonRunning
+                && rig.processManager.states[RemoteProxy.bridgeDaemonID] == .daemonRunning
+        }
+
+        XCTAssertEqual(rig.runner.controller(for: bTunnel)?.command.command, bLine,
+                       "the switch relaunched B's OWN tunnel — the stop resolution never crossed")
+        XCTAssertEqual(rig.runner.startedCommandIDs.filter { $0 == aTunnel }.count, 1,
+                       "A's tunnel was stopped and never relaunched")
+        XCTAssertNil(rig.processManager.portConflicts[bTunnel], "B's panel is B's business")
+        XCTAssertEqual(rig.store.config.settings.activeRemoteProxyID,
+                       rig.store.config.remoteProxies[1].id)
+    }
+
+    /// Saving the ACTIVE proxy restarts its pair; a bystander's manually started tunnel is
+    /// not part of that cycle in any way.
+    func testSaveRestartsOnlyTheSavedProxiesDaemons() async throws {
+        let (rig, aTunnel, bTunnel) = try await addPairWithManuallyStartedBystander()
+
+        rig.manager.saveRemoteProxy(rig.store.config.remoteProxies[0])
+
+        await sleepUntil { rig.runner.startedCommandIDs.filter { $0 == aTunnel }.count == 2 }
+        await sleepUntil {
+            rig.runner.startedCommandIDs.filter { $0 == RemoteProxy.bridgeDaemonID }.count == 2
+        }
+        assertBystanderUntouched(rig, bTunnel, startedBefore: 1)
+    }
+
+    /// Deleting the ACTIVE proxy stops its pair and removes its command; a bystander's
+    /// manually started tunnel outlives the deletion.
+    func testDeleteStopsOnlyTheDeletedProxiesDaemons() async throws {
+        let (rig, aTunnel, bTunnel) = try await addPairWithManuallyStartedBystander()
+        let aRemote = rig.store.config.remoteProxies[0]
+
+        rig.manager.deleteRemoteProxy(aRemote, alsoTunnelCommand: true)
+
+        await yieldUntil {
+            rig.processManager.states[aTunnel] == .idle
+                && rig.processManager.states[RemoteProxy.bridgeDaemonID] == .idle
+        }
+        assertBystanderUntouched(rig, bTunnel, startedBefore: 1)
+        XCTAssertEqual(rig.store.config.remoteProxies.count, 1, "only A was deleted")
+        XCTAssertNil(rig.store.commandsByID[aTunnel], "the tunnel command went with the proxy")
+    }
+
+    /// A discovered proxy displacing the remote selection stops the remote's pair (resolved
+    /// from the still-current selection); a bystander's manually started tunnel is not touched.
+    func testDisplacementStopsOnlyTheRemoteProxiesDaemons() async throws {
+        let (rig, aTunnel, bTunnel) = try await addPairWithManuallyStartedBystander()
+        let discovered = DiscoveredProxy(name: "peer", host: "192.168.1.9", port: 18080,
+                                         authRequired: false, exitIP: nil,
+                                         proto: "http+socks", schema: 1)
+
+        rig.manager.setActiveProxy(discovered)
+
+        await yieldUntil {
+            rig.processManager.states[aTunnel] == .idle
+                && rig.processManager.states[RemoteProxy.bridgeDaemonID] == .idle
+        }
+        assertBystanderUntouched(rig, bTunnel, startedBefore: 1)
+        XCTAssertNil(rig.store.config.settings.activeRemoteProxyID, "the remote selection was displaced")
+        XCTAssertEqual(rig.store.config.settings.activeProxyName, "peer")
+    }
+
     // MARK: - Creation
 
     func testAddRemoteProxyCreatesLinkedTunnelCommand() {
