@@ -64,6 +64,49 @@ final class ProcessManagerWatchdogTests: XCTestCase {
         await sleepUntil { fake.startedCommandIDs.count == 2 }
     }
 
+    func testWatchdogRestartYieldsToAManualStartWindow() async throws {
+        // A death schedules a restart; during the pause the user starts the command manually
+        // (a fresh pre-check window, parked so it is still open when the delay expires). The
+        // automatic restart must yield: no stale-snapshot launch over the user's start — the
+        // manual start launches the EDITED line and begins a new attempt series.
+        let fake = FakeCommandRunner()
+        let inspector = FakePortInspector()
+        inspector.park(query: 2, forPort: 8080)   // the manual run's pre-check parks (query 1 = first run)
+        var c = daemon(port: 8080)
+        c.maxWatchdogRestarts = 3
+        let m = ProcessManager(runner: fake, notifier: FakeNotifier(), reaper: FakeDaemonReaper(),
+                               portInspector: inspector, policy: Self.fastPolicy)
+
+        m.run(c)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        fake.controller(for: c.id)!.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        fake.controller(for: c.id)!.terminate(1)   // death → restart scheduled, 40 ms away
+        await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
+
+        var edited = c
+        edited.command = "kubectl port-forward svc/y 9090:90"
+        m.run(edited)                              // the user's start takes the row mid-backoff
+        await sleepUntil { inspector.queriedPorts.count == 2 }
+        try await Task.sleep(for: .milliseconds(120))   // well past the 40 ms delay
+        XCTAssertEqual(fake.startedCommandIDs.count, 1,
+                       "the automatic restart never fired into the user's window")
+
+        inspector.openGate()                       // release the manual pre-check
+        await sleepUntil { fake.startedCommandIDs.count == 2 }
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        XCTAssertEqual(ctrl.command.command, edited.command,
+                       "the EDITED line launches — the restart did not take the row")
+        ctrl.started(pid: 2)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        XCTAssertEqual(m.watchdogPhases[c.id], .armed)
+
+        // The counter reset is observable in the NEXT death's attempt number: a fresh user
+        // series restarts at attempt 1 — a carried-over counter would schedule attempt 2.
+        fake.controller(for: c.id)!.terminate(1)
+        await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
+    }
+
     func testUserStopDoesNotRestart() async {
         let fake = FakeCommandRunner()   // stop() auto-terminates with 143
         let c = daemon()

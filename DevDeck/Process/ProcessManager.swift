@@ -273,13 +273,25 @@ final class ProcessManager {
     // MARK: commands
 
     /// Register a deferred-start window (port pre-check, legacy kill-and-wait, appsToQuit
-    /// quit). A new registration supersedes the old one: the old window may no longer start
-    /// OR consume a stop, and a stop recorded against it is dropped — the user stopped THAT
-    /// window, not whatever takes the row next (a fresh run must survive its own stop having
-    /// landed on a superseded window).
+    /// quit, "Kill & start" waiting for the port). A new registration supersedes the old
+    /// one: the old window may no longer start OR consume a stop, and a stop recorded
+    /// against it is dropped — the user stopped THAT window, not whatever takes the row
+    /// next (a fresh run must survive its own stop having landed on a superseded window).
+    /// A sleeping watchdog restart is cancelled with the registration: the window belongs
+    /// to a user-initiated start, and the automatic restart must not fire into it and
+    /// launch a stale command snapshot over it (the restart path itself never registers a
+    /// window — it calls `startRun` directly — so this cancel always serves a user start).
     private func registerPendingStart(_ id: UUID, _ token: UUID) {
         pendingStop.removeValue(forKey: id)
         pendingStarts[id] = token
+        if watchdogRestartTasks[id] != nil {
+            watchdogRestartTasks[id]?.cancel()
+            watchdogRestartTasks[id] = nil
+            // The scheduled restart is gone; the row is the user's now. A successful start
+            // re-arms (and re-sets this phase); an abandoned one leaves an armed-but-inert
+            // watchdog that the next real start resets.
+            if case .restarting = watchdogPhases[id] { watchdogPhases[id] = .armed }
+        }
     }
 
     /// Run a command from the UI. A daemon with a known `port` goes through a proactive
@@ -878,9 +890,13 @@ final class ProcessManager {
             try? await Task.sleep(for: delay)
             guard let self, !Task.isCancelled else { return }
             self.watchdogRestartTasks[commandID] = nil
-            // The user may have stopped or restarted the daemon manually during the pause.
+            // The user may have stopped or restarted the daemon manually during the pause —
+            // or opened a deferred-start window (a port pre-check, an appsToQuit quit, a
+            // "Kill & start"): that start owns the row, and launching the stale snapshot
+            // here would discard it (startRun clears the window; the user's start yields).
             guard self.watchdogArmed.contains(commandID),
-                  self.active[commandID] == nil, self.adoptedPIDs[commandID] == nil else { return }
+                  self.active[commandID] == nil, self.adoptedPIDs[commandID] == nil,
+                  self.pendingStarts[commandID] == nil else { return }
             if let port = command.port {
                 // "Kill & start" already in flight — it will launch when the port frees.
                 if self.portConflicts[commandID]?.resolving == true { return }
@@ -888,6 +904,7 @@ final class ProcessManager {
                 // Re-check: the world may have changed while lsof ran.
                 guard self.watchdogArmed.contains(commandID),
                       self.active[commandID] == nil, self.adoptedPIDs[commandID] == nil,
+                      self.pendingStarts[commandID] == nil,
                       self.portConflicts[commandID]?.resolving != true else { return }
                 if let occupant {
                     // A foreign port owner: retries are futile — pause and ask the user.
