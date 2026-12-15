@@ -509,6 +509,12 @@ final class ProcessManager {
             DiagnosticLog.shared.log("Stop adopted daemon PID \(pid) [\(commandID.uuidString.prefix(8))]")
             reaper.killTree(pid: pid)
             adoptedPIDs.removeValue(forKey: commandID)
+            // A re-run over the adopted daemon may have opened a deferred-start window (the
+            // appsToQuit quit): kill the orphan AND cancel that start — left unaddressed,
+            // the window would launch the command once the apps close, against the stop.
+            if let generation = pendingStarts[commandID] {
+                pendingStop[commandID] = generation
+            }
             states[commandID] = .idle
             return
         }
@@ -518,9 +524,12 @@ final class ProcessManager {
             return
         }
         // No live run: is a deferred start in flight? Address the stop to its generation and
-        // drop the spinner at once — the window honors the stop when its task resumes.
+        // drop the spinner at once — the window honors the stop when its task resumes. A
+        // conflict panel under a "Kill & start" window goes with it: its button must not
+        // raise the command the user just stopped.
         if let generation = pendingStarts[commandID] {
             pendingStop[commandID] = generation
+            portConflicts[commandID] = nil
             states[commandID] = .idle
             return
         }
@@ -755,7 +764,9 @@ final class ProcessManager {
     // MARK: port conflicts
 
     /// "Kill & start" from the conflict panel: SIGTERM the occupant's subtree, wait for the
-    /// port to free (SIGKILL escalation if it doesn't), then launch our daemon.
+    /// port to free (SIGKILL escalation if it doesn't), then launch our daemon. The wait is
+    /// a deferred-start window: a stop during it cancels THIS start (and takes the panel
+    /// down) instead of being a no-op while the launch went ahead anyway.
     func killOccupantAndStart(_ commandID: UUID) {
         guard var conflict = portConflicts[commandID], !conflict.resolving else { return }
         conflict.resolving = true
@@ -765,6 +776,8 @@ final class ProcessManager {
         let command = conflict.command
         DiagnosticLog.shared.log("Port \(port): killing occupant \(occupant.processName) (PID \(occupant.pid))")
         reaper.killTree(pid: occupant.pid)
+        let windowToken = UUID()
+        registerPendingStart(commandID, windowToken)
         Task { @MainActor [weak self] in
             guard let self else { return }
             var freed = await self.awaitPortFree(port)
@@ -774,6 +787,17 @@ final class ProcessManager {
                     level: .warn)
                 self.reaper.forceKillTree(pid: occupant.pid)
                 freed = await self.awaitPortFree(port)
+            }
+            // Superseded (a fresh run re-registered the window, or a run actually launched):
+            // yield — the row and the panel belong to someone else now.
+            guard self.pendingStarts[commandID] == windowToken else { return }
+            self.pendingStarts[commandID] = nil
+            // A stop during the wait was addressed to THIS window: no launch, panel down,
+            // row at rest.
+            if self.pendingStop.removeValue(forKey: commandID) != nil {
+                self.portConflicts[commandID] = nil
+                self.states[commandID] = .idle
+                return
             }
             // The user may have dismissed the panel while we waited.
             guard self.portConflicts[commandID]?.resolving == true else { return }

@@ -175,6 +175,41 @@ final class ProcessManagerAdoptionTests: XCTestCase {
 
     // MARK: - stop lifecycle (the flag must never outlive its scenario)
 
+    func testStopDuringTheQuitWindowOfAnAdoptedDaemonReRunCancelsTheStart() async throws {
+        // An adopted daemon (no managed run) re-run with appsToQuit: while the quit window is
+        // open, the only stoppable things are the orphan PID and the window. The stop must do
+        // BOTH — kill the orphan AND cancel the start — previously the adopted branch returned
+        // before recording the pending stop, and the command launched once the apps closed.
+        let runner = FakeCommandRunner()
+        let reaper = FakeDaemonReaper()
+        let apps = FakeAppController()
+        apps.willQuit = ["com.chrome"]
+        let c = Command(id: UUID(), name: "tunnel", command: "ssh -N -D 127.0.0.1:1080 host",
+                        isDaemon: true,
+                        appsToQuit: [AppRef(bundleID: "com.chrome", name: "Chrome")])
+        reaper.orphanByCommand[c.command] = 9001   // plain adoption: matched by the current line
+        let m = ProcessManager(runner: runner, notifier: FakeNotifier(), appController: apps,
+                               reaper: reaper, policy: Self.fastPolicy)
+
+        m.adoptSurvivingDaemons(commands: [c.id: c])
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+
+        apps.gateNextQuit()                        // hold the quit window open
+        m.run(c)                                   // re-run over the adopted daemon
+        await yieldUntil { apps.quitCalls.count == 1 }
+        XCTAssertEqual(m.states[c.id], .running, "the quit window shows a spinner — a stop has a target")
+        m.stop(c.id)                               // lands while the quit is gated
+        XCTAssertEqual(m.states[c.id], .idle)
+        apps.releaseQuit()
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(runner.startedCommandIDs.isEmpty,
+                      "the stop during the quit window cancelled the start")
+        XCTAssertEqual(m.states[c.id], .idle)
+        XCTAssertTrue(reaper.killed.contains(9001), "the orphan was killed too")
+        XCTAssertTrue(apps.relaunchCalls.isEmpty)
+    }
+
     func testStopInAKillAndWaitWindowDoesNotPoisonAFreshRun() async throws {
         // Interleave: a stop lands in the legacy kill-and-wait window; the user then starts
         // the command fresh. The fresh start's pre-check supersedes the window — the stop was

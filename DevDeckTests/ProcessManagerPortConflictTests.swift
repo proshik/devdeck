@@ -97,6 +97,37 @@ final class ProcessManagerPortConflictTests: XCTestCase {
         XCTAssertNil(m.portConflicts[c.id])
     }
 
+    func testStopDuringTheKillAndStartWaitCancelsTheLaunch() async throws {
+        // "Kill & start" waits for the port to free — a deferred-start window. A stop during
+        // the wait must cancel the launch and take the panel down: previously the stop found
+        // no target (no run, no adopted PID, no registered window), the port freed, and the
+        // daemon started anyway.
+        let fake = FakeCommandRunner()
+        let inspector = FakePortInspector()
+        let reaper = FakeDaemonReaper()
+        inspector.occupants[8080] = PortOccupant(pid: 555, processName: "python3")
+        let c = daemon()
+        let m = makeManager(runner: fake, inspector: inspector, reaper: reaper)
+
+        m.run(c)
+        await sleepUntil { m.portConflicts[c.id] != nil }
+
+        inspector.park(query: 2, forPort: 8080)   // the kill-and-start's first port poll parks
+        m.killOccupantAndStart(c.id)              // its window registers synchronously
+        await sleepUntil { inspector.queriedPorts.count == 2 }
+        m.stop(c.id)
+        XCTAssertEqual(m.states[c.id], .idle)
+        XCTAssertNil(m.portConflicts[c.id], "the panel goes with the stop")
+
+        inspector.occupants = [:]                 // SIGTERM worked — the port frees
+        inspector.openGate()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(fake.startedCommandIDs.isEmpty,
+                      "the stop during the wait cancelled the kill-and-start launch")
+        XCTAssertEqual(m.states[c.id], .idle)
+        XCTAssertNil(m.portConflicts[c.id])
+    }
+
     func testReactiveDetectionAfterFastFailure() async {
         let fake = FakeCommandRunner()
         let inspector = FakePortInspector()
