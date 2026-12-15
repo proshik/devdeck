@@ -21,7 +21,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     /// hidden, when the proxy is selected but not live — "selected but down" is a state worth
     /// seeing, unlike "no proxy at all". Every visible property (hidden/alpha/tint) is owned by
     /// `TrayIcon.applyProxyIndicator`, applied on the first refresh before the view can show.
-    private let proxyView: NSImageView = {
+    /// Internal (not private) so the controller-level wiring test can assert the real view.
+    let proxyView: NSImageView = {
         let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 9, height: 9))
         view.image = TrayIcon.proxyGlyph()
         view.isHidden = true
