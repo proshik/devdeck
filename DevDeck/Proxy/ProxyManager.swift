@@ -350,15 +350,19 @@ final class ProxyManager {
         defer { refreshDerivedState() }
         guard let remote else {
             pendingRemoteStart = nil
+            // Resolve the tunnel BEFORE the store clears the selection: stop only the
+            // deselected proxy's daemons — never another proxy's manually started tunnel.
+            let deselectedTunnel = activeRemoteProxy?.tunnelCommandID
             store?.setActiveRemoteProxy(id: nil)
-            stopRemote()
+            stopRemote(tunnelID: deselectedTunnel)
             return
         }
         // Switching from ANOTHER remote proxy: its tunnel must not outlive the selection, and the
         // bridge — one synthetic daemon shared by every remote proxy — must come back on the new
-        // proxy's ports. Stop BEFORE the store changes the id (stopRemote resolves the tunnel
-        // through the current selection).
-        if let previous = activeRemoteProxy, previous.id != remote.id { stopRemote() }
+        // proxy's ports. Stop from the PREVIOUS remote's own id: the store is about to change.
+        if let previous = activeRemoteProxy, previous.id != remote.id {
+            stopRemote(tunnelID: previous.tunnelCommandID)
+        }
         store?.setActiveRemoteProxy(id: remote.id)
         // Chosen again while its start already waits: that start goes on, nothing is doubled.
         guard pendingRemoteStart != remote.id else { return }
@@ -398,7 +402,7 @@ final class ProxyManager {
         let wasActive = store?.config.settings.activeRemoteProxyID == updated.id
         store?.upsertRemoteProxy(updated)
         guard wasActive else { return }
-        stopRemote()
+        stopRemote(tunnelID: updated.tunnelCommandID)
         // forceRestart: `stopRemote()` just ran, synchronously, in this same call — `stop()` only
         // requests the stop, it never rewrites `states[]` itself (that happens later, when the
         // runner's own termination event is drained). Read right now, `states[]` still says
@@ -443,7 +447,9 @@ final class ProxyManager {
     /// Delete a remote proxy (and optionally its tunnel command). The store clears the selection;
     /// the daemons must not outlive it.
     func deleteRemoteProxy(_ remote: RemoteProxy, alsoTunnelCommand: Bool) {
-        if store?.config.settings.activeRemoteProxyID == remote.id { stopRemote() }
+        if store?.config.settings.activeRemoteProxyID == remote.id {
+            stopRemote(tunnelID: remote.tunnelCommandID)
+        }
         store?.deleteRemoteProxy(id: remote.id)
         if alsoTunnelCommand, let tunnelID = remote.tunnelCommandID {
             store?.delete(commandID: tunnelID)
@@ -481,30 +487,23 @@ final class ProxyManager {
         }
     }
 
-    /// Stop the pair and take the generated config back off the disk. Mirror of `stopShare`.
+    /// Stop the given remote proxy's tunnel — EXPLICIT: every caller resolves the tunnel id
+    /// from its own remote BEFORE any selection change, because a lookup through the current
+    /// selection goes stale the moment the store clears it (deselect clears first) and must
+    /// never fall back to "every linked tunnel": deselecting A must not stop a tunnel of B
+    /// that the user started manually. Plus the shared bridge, and the generated config
+    /// comes back off the disk.
     ///
-    /// Both branches stop the tunnel UNCONDITIONALLY: `stop()` is a safe no-op for an
-    /// idle/failed row, and a tunnel in watchdog backoff (`.failed`, a restart task sleeping
-    /// out a 30 s pause) or paused on a port conflict MUST be torn down here — otherwise the
-    /// deselected watchdog later raises the tunnel on its own: no bridge, no env file,
-    /// unwatched, possibly holding the SOCKS port against the next selection.
-    private func stopRemote() {
-        if let tunnelID = store?.config.remoteProxies
-            .first(where: { $0.id == store?.config.settings.activeRemoteProxyID })?.tunnelCommandID {
+    /// The tunnel stop is UNCONDITIONAL: `stop()` is a safe no-op for an idle/failed row,
+    /// and a tunnel in watchdog backoff (`.failed`, a restart task sleeping out a 30 s
+    /// pause) or paused on a port conflict MUST be torn down here — otherwise the deselected
+    /// watchdog later raises the tunnel on its own: no bridge, no env file, unwatched,
+    /// possibly holding the SOCKS port against the next selection.
+    private func stopRemote(tunnelID: UUID?) {
+        if let tunnelID {
             processManager?.stop(tunnelID)
             processManager?.dismissPortConflict(tunnelID)
             remoteStopping.insert(tunnelID)
-        } else {
-            // The selection may already be cleared (deselect clears first) — stop every linked
-            // tunnel regardless of its state: a live one dies, a backed-off one loses its
-            // watchdog, and neither can outlive the deselection.
-            for remote in store?.config.remoteProxies ?? [] {
-                if let id = remote.tunnelCommandID {
-                    processManager?.stop(id)
-                    processManager?.dismissPortConflict(id)
-                    remoteStopping.insert(id)
-                }
-            }
         }
         processManager?.stop(RemoteProxy.bridgeDaemonID)
         processManager?.dismissPortConflict(RemoteProxy.bridgeDaemonID)
@@ -826,9 +825,11 @@ final class ProxyManager {
             return
         }
         // Choosing a discovered proxy displaces a remote one — its daemons must not keep running
-        // for a selection that no longer exists. Stop BEFORE the store clears the id (stopRemote
-        // resolves the tunnel command through the still-current selection).
-        if store?.config.settings.activeRemoteProxyID != nil { stopRemote() }
+        // for a selection that no longer exists. The selection is still current here: resolve
+        // the tunnel from it before the store clears the id.
+        if store?.config.settings.activeRemoteProxyID != nil {
+            stopRemote(tunnelID: activeRemoteProxy?.tunnelCommandID)
+        }
         pendingRemoteStart = nil
         let sameAsBefore = store?.config.settings.activeProxyName == proxy.name
         store?.setActiveProxy(name: proxy.name,

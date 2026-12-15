@@ -99,6 +99,36 @@ final class ProxyManagerRemoteTests: XCTestCase {
         rig.manager.setActiveRemoteProxy(rig.remote)
     }
 
+    /// Regression (a8b9c51): deselecting proxy A must not stop proxy B's tunnel. The old
+    /// stopRemote resolved the tunnel through the (already cleared) selection, missed, and
+    /// tore down EVERY linked tunnel — including one the user started manually.
+    func testDeselectStopsOnlyTheDeselectedProxiesDaemons() async throws {
+        let rig = makeRig()
+        rig.manager.addRemoteProxy(name: "a", destination: "user@a", localPort: 18888, socksPort: 1080)
+        rig.manager.addRemoteProxy(name: "b", destination: "user@b", localPort: 18889, socksPort: 1081)
+        rig.manager.setActiveRemoteProxy(rig.store.config.remoteProxies[0])
+        await rig.bringBothUp()
+        let aTunnel = try XCTUnwrap(rig.store.config.remoteProxies[0].tunnelCommandID)
+        let bTunnel = try XCTUnwrap(rig.store.config.remoteProxies[1].tunnelCommandID)
+
+        // B's tunnel is a regular visible daemon — start it by hand, as the user would.
+        let bCommand = try XCTUnwrap(rig.store.commandsByID[bTunnel])
+        rig.processManager.run(bCommand)
+        await sleepUntil { rig.runner.startedCommandIDs.contains(bTunnel) }
+        rig.runner.controller(for: bTunnel)?.started(pid: 77)
+        await yieldUntil { rig.processManager.states[bTunnel] == .daemonRunning }
+
+        rig.manager.setActiveRemoteProxy(nil)
+
+        await yieldUntil { rig.processManager.states[aTunnel] == .idle }
+        XCTAssertEqual(rig.processManager.states[bTunnel], .daemonRunning,
+                       "deselecting A must not stop B's manually started tunnel")
+        XCTAssertNil(rig.processManager.portConflicts[bTunnel], "B's panel is B's business")
+        XCTAssertEqual(rig.processManager.states[RemoteProxy.bridgeDaemonID], .idle,
+                       "the bridge is shared — it goes down with the deselection")
+        XCTAssertEqual(rig.store.config.remoteProxies.count, 2, "only the selection was cleared")
+    }
+
     // MARK: - Creation
 
     func testAddRemoteProxyCreatesLinkedTunnelCommand() {
