@@ -259,6 +259,10 @@ final class ProxyManager {
     /// Keychain regardless.
     func stopShare() {
         processManager?.stop(ProxyShare.daemonID)
+        // A backed-off or conflict-paused listener must not outlive the share being turned
+        // off: stop() disarms the watchdog, this clears a panel whose "Kill & start" would
+        // otherwise raise a deselected gost/built-in listener later.
+        processManager?.dismissPortConflict(ProxyShare.daemonID)
         stopAdvertising()
         clientMonitor.clear()
         _ = shareConfigFile.remove()
@@ -478,23 +482,32 @@ final class ProxyManager {
     }
 
     /// Stop the pair and take the generated config back off the disk. Mirror of `stopShare`.
+    ///
+    /// Both branches stop the tunnel UNCONDITIONALLY: `stop()` is a safe no-op for an
+    /// idle/failed row, and a tunnel in watchdog backoff (`.failed`, a restart task sleeping
+    /// out a 30 s pause) or paused on a port conflict MUST be torn down here — otherwise the
+    /// deselected watchdog later raises the tunnel on its own: no bridge, no env file,
+    /// unwatched, possibly holding the SOCKS port against the next selection.
     private func stopRemote() {
         if let tunnelID = store?.config.remoteProxies
             .first(where: { $0.id == store?.config.settings.activeRemoteProxyID })?.tunnelCommandID {
             processManager?.stop(tunnelID)
+            processManager?.dismissPortConflict(tunnelID)
             remoteStopping.insert(tunnelID)
         } else {
             // The selection may already be cleared (deselect clears first) — stop every linked
-            // tunnel that is up rather than leaving an orphan behind.
+            // tunnel regardless of its state: a live one dies, a backed-off one loses its
+            // watchdog, and neither can outlive the deselection.
             for remote in store?.config.remoteProxies ?? [] {
-                if let id = remote.tunnelCommandID,
-                   processManager?.states[id] == .daemonRunning || processManager?.states[id] == .running {
+                if let id = remote.tunnelCommandID {
                     processManager?.stop(id)
+                    processManager?.dismissPortConflict(id)
                     remoteStopping.insert(id)
                 }
             }
         }
         processManager?.stop(RemoteProxy.bridgeDaemonID)
+        processManager?.dismissPortConflict(RemoteProxy.bridgeDaemonID)
         remoteStopping.insert(RemoteProxy.bridgeDaemonID)
         _ = bridgeConfigFile.remove()
     }

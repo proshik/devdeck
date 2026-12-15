@@ -36,6 +36,7 @@ final class ProxyManagerRemoteTests: XCTestCase {
         let store: CommandStore
         let processManager: ProcessManager
         let runner: FakeCommandRunner
+        let inspector: FakePortInspector
         let bridgeConfig: FakePrivateFile
         let envFile: FakePrivateFile
 
@@ -62,13 +63,15 @@ final class ProxyManagerRemoteTests: XCTestCase {
         }
     }
 
-    private func makeRig(lanIP: String? = "192.168.1.42") -> Rig {
+    private func makeRig(lanIP: String? = "192.168.1.42",
+                         policy: SupervisionPolicy = ProxyManagerRemoteTests.fastPolicy) -> Rig {
         let store = CommandStore(configURL: url)
         let runner = FakeCommandRunner()
+        let inspector = FakePortInspector()
         let processManager = ProcessManager(runner: runner, notifier: FakeNotifier(),
                                            reaper: FakeDaemonReaper(),
-                                           portInspector: FakePortInspector(),
-                                           policy: Self.fastPolicy)
+                                           portInspector: inspector,
+                                           policy: policy)
         let bridgeConfig = FakePrivateFile(url: URL(fileURLWithPath: "/fake/proxy-bridge.json"))
         let envFile = FakePrivateFile()
         let manager = ProxyManager(
@@ -86,7 +89,7 @@ final class ProxyManagerRemoteTests: XCTestCase {
         manager.store = store
         manager.processManager = processManager
         return Rig(manager: manager, store: store, processManager: processManager,
-                   runner: runner, bridgeConfig: bridgeConfig, envFile: envFile)
+                   runner: runner, inspector: inspector, bridgeConfig: bridgeConfig, envFile: envFile)
     }
 
     /// Add through the manager and select — the setup most tests start from.
@@ -199,6 +202,55 @@ final class ProxyManagerRemoteTests: XCTestCase {
         try XCTUnwrap(rig.runner.controller(for: second.tunnelCommandID!)).started(pid: 43)
         rig.bridgeController?.started(pid: nil)
         await yieldUntil { rig.manager.activeProxy?.isLive == true }
+    }
+
+    /// A tunnel that died with the watchdog armed sits in `.failed` while the restart task
+    /// sleeps out its pause. Deselecting the proxy must tear that down: `stop()` is a no-op
+    /// for the dead row but deactivates the watchdog — the sleeping restart must never raise
+    /// a deselected tunnel (no bridge, no env file, unwatched).
+    func testDeselectDuringWatchdogBackoffDisarmsTheRestart() async throws {
+        let backoffPolicy = SupervisionPolicy(
+            restartDelays: [.seconds(5), .seconds(5), .seconds(5)],   // the backoff window stays open
+            stabilityWindow: .milliseconds(150),
+            adoptedPollInterval: .milliseconds(30),
+            portFreePollInterval: .milliseconds(10),
+            portFreeTimeout: .milliseconds(100))
+        let rig = makeRig(policy: backoffPolicy)
+        addAndSelect(rig)
+        await rig.bringBothUp()
+        let tunnelID = try XCTUnwrap(rig.remote.tunnelCommandID)
+
+        rig.tunnelController?.terminate(1)   // dies → the watchdog schedules a restart, 5 s away
+        await yieldUntil { rig.processManager.watchdogPhases[tunnelID] == .restarting(attempt: 1) }
+        XCTAssertEqual(rig.processManager.states[tunnelID], .failed(code: 1))
+
+        rig.manager.setActiveRemoteProxy(nil)
+
+        try await Task.sleep(for: .milliseconds(200))   // well short of the 5 s pause
+        XCTAssertEqual(rig.runner.startedCommandIDs.filter { $0 == tunnelID }.count, 1,
+                       "the backed-off restart must not raise the deselected tunnel")
+        XCTAssertNil(rig.processManager.watchdogPhases[tunnelID], "the watchdog is discharged")
+        XCTAssertEqual(rig.processManager.states[tunnelID], .failed(code: 1))
+    }
+
+    /// A tunnel paused on a port conflict (watchdog `.pausedOnConflict`, panel up): deselect
+    /// must clear the panel too — its "Kill & start" would otherwise raise the deselected
+    /// tunnel later.
+    func testDeselectClearsTheTunnelsConflictPanel() async throws {
+        let rig = makeRig()
+        addAndSelect(rig)
+        await rig.bringBothUp()
+        let tunnelID = try XCTUnwrap(rig.remote.tunnelCommandID)
+        rig.inspector.occupants[1080] = PortOccupant(pid: 4242, processName: "ssh")
+        rig.tunnelController?.terminate(1)
+        await yieldUntil { rig.processManager.watchdogPhases[tunnelID] == .pausedOnConflict }
+        XCTAssertNotNil(rig.processManager.portConflicts[tunnelID])
+
+        rig.manager.setActiveRemoteProxy(nil)
+
+        XCTAssertNil(rig.processManager.portConflicts[tunnelID],
+                     "the panel must not outlive the deselection")
+        XCTAssertNil(rig.processManager.watchdogPhases[tunnelID])
     }
 
     /// Choosing the same proxy again while its start waits joins that start: no early pre-check
