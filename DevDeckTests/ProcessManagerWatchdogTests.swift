@@ -252,12 +252,38 @@ final class ProcessManagerWatchdogTests: XCTestCase {
 
     func testDefaultStabilityWindows() {
         // Ordinary daemons keep the 10 s semantics (a daemon stable for 10 s is stable). Proxy
-        // daemons get the extended window: it must cover the worst unhealthy-attempt lifetime —
-        // DNS is unbounded (~15–30 s), ConnectTimeout (10 s) applies per address (3–4 addresses
-        // → 30–40 s), and the keepalive death adds ~45 s — worst case ~90–115 s. An attempt
-        // alive at 120 s is healthy by construction: ssh would already have died of keepalives.
+        // daemons get the extended window: a heuristic sized for the realistic worst-case
+        // attempt — a working resolver and one or two addresses (~45–75 s), plus the keepalive
+        // death. It is deliberately NOT raised to cover the pathological mode (unbounded DNS,
+        // many addresses) — see testProxyAttemptOutlivingTheExtendedWindowResetsTheCounter.
         XCTAssertEqual(SupervisionPolicy().stabilityWindow, .seconds(10))
         XCTAssertGreaterThanOrEqual(SupervisionPolicy().extendedStabilityWindow, .seconds(120))
+    }
+
+    func testProxyAttemptOutlivingTheExtendedWindowResetsTheCounter() async throws {
+        // The documented limitation, in fast time: the extended window is a heuristic, not a
+        // health guarantee. An attempt that outlives it (a pathological connect: unbounded DNS,
+        // many addresses) counts as stable — the counter resets and the give-up limit stretches.
+        // One attempt surviving the window proves the reset: the next death must schedule
+        // attempt 1 again, not attempt 2.
+        let fake = FakeCommandRunner()
+        var policy = Self.shortBasePolicy
+        policy.extendedStabilityWindow = .milliseconds(150)
+        var c = daemon()
+        c.maxWatchdogRestarts = 3
+        let m = makeManager(runner: fake, policy: policy)
+
+        m.run(c)
+        await sleepUntil { fake.startedCommandIDs.count == 1 }
+        let ctrl = try XCTUnwrap(fake.controller(for: c.id))
+        ctrl.started(pid: 1)
+        await yieldUntil { m.states[c.id] == .daemonRunning }
+        try? await Task.sleep(for: .milliseconds(250))   // outlive the 150 ms extended window
+        ctrl.terminate(1)
+
+        await yieldUntil { m.watchdogPhases[c.id] == .restarting(attempt: 1) }
+        XCTAssertEqual(fake.startedCommandIDs.count, 1,
+                       "the reset fired — the next restart is attempt 1, the limit stretched")
     }
 
     func testStabilityWindowResolutionFollowsTheCommand() {
@@ -326,9 +352,9 @@ final class ProcessManagerWatchdogTests: XCTestCase {
 
     func testFailureCounterSurvivesAttemptsThatDieInsideTheStabilityWindow() async throws {
         // The black-hole shape in fast time: every attempt lives 100 ms — longer than the base
-        // restart delays, but INSIDE the extended stability window (a real tunnel: a ~90–115 s
-        // attempt inside the 120 s window). The counter must then grow to the limit and give up;
-        // a reset here would restart the tunnel forever.
+        // restart delays, but INSIDE the extended stability window (a real tunnel: a ~45–75 s
+        // attempt inside the 120 s heuristic window). The counter must then grow to the limit
+        // and give up; a reset here would restart the tunnel forever.
         let fake = FakeCommandRunner()
         var c = daemon()
         c.maxWatchdogRestarts = 3

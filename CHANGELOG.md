@@ -225,13 +225,16 @@ versioning follows [SemVer](https://semver.org/).
   is grounded again. Host-side effects remain visible in Pressure / Swap.
 - The proxy daemons' watchdog (the ssh tunnel, the bridge, the gost listener) now retries **12
   times** — 2/3/5 s, then 30-second pauses — instead of giving up after 3 attempts in ~10 seconds,
-  which is shorter than the network drop a tunnel should outlive. Give-up stays reachable: 10 s of
-  base pauses + 9 × 30 s extended ones, plus the attempts' own lifetimes — ~5 minutes after the
-  first death when attempts die instantly, ~14–20 minutes when each attempt also burns a
-  black-hole lifetime. Their stability window is sized for the tunnel too: an attempt must stay up
-  **120 s** before the failure counter resets (ordinary daemons: 10 s, unchanged) — DNS is
-  unbounded, `ConnectTimeout` applies per address, and the keepalive death adds ~45 s, so a
-  black-holed attempt can live ~90–115 s and must not look "stable".
+  which is shorter than the network drop a tunnel should outlive. Give-up stays reachable, with
+  one formula behind the numbers below: **give-up ≈ 280 s of pauses (2+3+5 s + 9 × 30 s) +
+  12 × L**, where L is one attempt's lifetime — ≈5 minutes when attempts die instantly
+  (connection refused, L≈0), ≈14–20 minutes when each attempt connects and then black-holes
+  (L≈45–75 s), ≈23–28 minutes in a pathological connect phase (L≈90–115 s). Their stability
+  window is sized for the tunnel too: an attempt must stay up **120 s** before the failure
+  counter resets (ordinary daemons: 10 s, unchanged). That window is a heuristic for the
+  realistic worst case — a working resolver and one or two addresses; a pathological connect
+  (unbounded DNS, many addresses) can outlive it and reset the counter, leaving give-up
+  unreachable in that mode — a known, documented limitation.
 - The per-command flag is now **"Route through the active proxy"** (was "Route through the LAN
   proxy"). Behaviour is unchanged — the old wording made the remote/VDS proxy look unsupported.
 - The `dp` shell helper honors a network-independent scope (`DEVDECK_PROXY_LAN=*`) for loopback
