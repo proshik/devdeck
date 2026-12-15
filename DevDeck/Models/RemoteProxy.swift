@@ -69,16 +69,19 @@ struct RemoteProxy: Codable, Equatable, Identifiable {
     /// matches this proxy's — a mismatch means the command belongs to some other setup.
     ///
     /// The migration is conservative: it starts from a COPY of the input and touches only the
-    /// command line, the watchdog limit and the `legacyCommandString` alias the adopter probes —
-    /// everything the user customized (env, working directory, the watchdog toggle, …) is kept
-    /// as-is. Pure and static so the store can apply it during decode and tests can exercise it
-    /// directly.
+    /// command line, the watchdog limit WHEN THE USER HAS NOT SET ONE (a raised or lowered
+    /// budget is the user's own choice — it survives) and the `legacyCommandString` alias the
+    /// adopter probes — everything the user customized (env, working directory, the watchdog
+    /// toggle, …) is kept as-is. Pure and static so the store can apply it during decode and
+    /// tests can exercise it directly.
     func migrateLegacyTunnelCommand(_ command: Command) -> Command? {
         guard let match = command.command.firstMatch(of: Self.legacyTunnelCommandPattern),
               Int(match.1) == socksPort else { return nil }
         var migrated = command
         migrated.command = makeTunnelCommand(destination: String(match.2)).command
-        migrated.maxWatchdogRestarts = Self.tunnelWatchdogRestarts
+        if migrated.maxWatchdogRestarts == nil {
+            migrated.maxWatchdogRestarts = Self.tunnelWatchdogRestarts
+        }
         migrated.legacyCommandString = command.command
         return migrated
     }

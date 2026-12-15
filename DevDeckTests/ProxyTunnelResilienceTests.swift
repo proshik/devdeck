@@ -82,8 +82,25 @@ final class ProxyTunnelResilienceTests: XCTestCase {
         XCTAssertEqual(migrated.port, 1080)
         XCTAssertEqual(migrated.command,
                        "ssh -N -D 127.0.0.1:1080 \(Self.keepaliveOptions) root@host")
-        XCTAssertEqual(migrated.maxWatchdogRestarts, RemoteProxy.tunnelWatchdogRestarts)
+        XCTAssertEqual(migrated.maxWatchdogRestarts, RemoteProxy.tunnelWatchdogRestarts,
+                       "no user-set budget — the migration grants the tunnel budget")
         XCTAssertEqual(migrated.legacyCommandString, legacy.command)
+    }
+
+    func testMigrationKeepsAUserSetWatchdogBudget() throws {
+        // A user who raised (or lowered) the budget made that choice deliberately: the
+        // migration grants the tunnel budget only when none was set.
+        let remote = RemoteProxy(name: "vds", socksPort: 1080)
+        let legacy = Command(id: UUID(), name: "Tunnel vds",
+                             command: "ssh -N -D 127.0.0.1:1080 root@host",
+                             isDaemon: true, watchdogEnabled: true, port: 1080,
+                             maxWatchdogRestarts: 5)
+
+        let migrated = try XCTUnwrap(remote.migrateLegacyTunnelCommand(legacy))
+
+        XCTAssertEqual(migrated.maxWatchdogRestarts, 5, "the user's own budget survives")
+        XCTAssertEqual(migrated.command,
+                       "ssh -N -D 127.0.0.1:1080 \(Self.keepaliveOptions) root@host")
     }
 
     func testAlreadyMigratedCommandIsLeftAlone() {
