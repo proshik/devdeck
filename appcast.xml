@@ -6,6 +6,14 @@
         <description>DevDeck updates feed</description>
         <language>en</language>
         <item>
+            <title>0.26.0</title>
+            <pubDate>Wed, 16 Dec 2026 08:17:02 +0000</pubDate>
+            <sparkle:version>332</sparkle:version>
+            <sparkle:shortVersionString>0.26.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/proshik/devdeck/releases/download/v0.26.0/DevDeck-0.26.0.dmg" length="8925272" type="application/octet-stream" sparkle:edSignature="bJaAMiepYElSRiixrRgNmTURm3zSN0RdJVymuxAuAYQsBtV/C/bcwauTASVmz9C7am05GGmxAbguLlEYuLANCQ=="/>
+        </item>
+        <item>
             <title>0.25.0</title>
             <pubDate>Thu, 26 Nov 2026 21:45:00 +0000</pubDate>
             <sparkle:version>307</sparkle:version>
@@ -20,14 +28,6 @@
             <sparkle:shortVersionString>0.24.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/proshik/devdeck/releases/download/v0.24.0/DevDeck-0.24.0.dmg" length="8574894" type="application/octet-stream" sparkle:edSignature="SmnSAYWTaH7AtsXqnV078xc1dMyPDYU/U2eAYfNaUeE2N+84bxSJvCRw8bNNBLb1i0yYpKsvLe/vdbA9HxPPAA=="/>
-        </item>
-        <item>
-            <title>0.23.3</title>
-            <pubDate>Sat, 21 Nov 2026 21:14:49 +0000</pubDate>
-            <sparkle:version>293</sparkle:version>
-            <sparkle:shortVersionString>0.23.3</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/proshik/devdeck/releases/download/v0.23.3/DevDeck-0.23.3.dmg" length="8304819" type="application/octet-stream" sparkle:edSignature="/1iUQ32OCxV4XtWruP8SR5a7Lh8RxCjgrXGtdbJ73+Ip72WAQ1xaYOS31SltYAK6+O4TVHeCJwwFCTtQuDtaCg=="/>
         </item>
     </channel>
 </rss>
